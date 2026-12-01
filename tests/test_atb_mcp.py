@@ -49,7 +49,9 @@ def test_keyless_stdio_boot_and_list_tools(tmp_path: Path) -> None:
                     "set_pickup_shop",
                     "manage_cart",
                     "preview_checkout_and_slots",
+                    "submit_pickup_order",
                     "get_orders_and_receipts",
+                    "cancel_order",
                 }.issubset(names)
                 for t in tools_resp.tools:
                     assert t.description and len(t.description) < 220
@@ -83,5 +85,75 @@ def test_live_atb_mcp_tools() -> None:
         if client._bearer_token:
             cart_md = await atb_mcp.manage_cart(action="get", city_id=433, shop_id=1679)
             assert "ATB Cart" in cart_md
+
+    asyncio.run(_run())
+
+
+def test_submit_pickup_order_and_cancel_safeguards(monkeypatch) -> None:
+    from atb_api.models import CartItem, CartState
+
+    async def _run() -> None:
+        calls: list[str] = []
+
+        class FakeClient:
+            session = type("S", (), {"city_id": 433, "shop_id": 1679})()
+
+            async def get_cart(self, **kwargs):  # type: ignore[no-untyped-def]
+                return CartState(
+                    items=[CartItem(productCode=101, title="Молоко", quantity=1, newPrice="42.50")],
+                    summary={"total": 42.5},
+                )
+
+            async def get_receiving_method(self):  # type: ignore[no-untyped-def]
+                return {"receivingMethodId": 1, "cityId": 433, "oldShopId": 1679, "shopAddress": "вул. Городоцька, 64"}
+
+            async def get_checkout_data(self, **kwargs):  # type: ignore[no-untyped-def]
+                return {"date": {"todayStart": 1796076000}, "paymethod": {"online": "abank", "cash": "cash"}}
+
+            async def get_time_slots(self, **kwargs):  # type: ignore[no-untyped-def]
+                return [{"value": "68400-72000", "text": "19:00 - 20:00"}]
+
+            async def get_profile(self):  # type: ignore[no-untyped-def]
+                return {"firstName": "", "email": ""}
+
+            def normalize_if_no_product(self, val):  # type: ignore[no-untyped-def]
+                return 1
+
+            def build_pickup_order_payload(self, cd, **kwargs):  # type: ignore[no-untyped-def]
+                from atb_api import AtbClient
+
+                return AtbClient.build_pickup_order_payload(cd, **kwargs)
+
+            async def create_order(self, payload, *, confirm_purchase: bool = False):  # type: ignore[no-untyped-def]
+                calls.append(f"create:{confirm_purchase}")
+                return {"orderId": 999, "payload": payload}
+
+            async def get_cancel_reasons(self):  # type: ignore[no-untyped-def]
+                return [{"id": 1, "name": "Передумав"}]
+
+            async def cancel_order(self, oid, **kwargs):  # type: ignore[no-untyped-def]
+                calls.append(f"cancel:{oid}:{kwargs.get('confirm_cancel')}")
+                return {"ok": True}
+
+        monkeypatch.setattr(atb_mcp, "_get_client", lambda: FakeClient())
+
+        staged = await atb_mcp.submit_pickup_order(confirm_purchase=False)
+        assert '"status": "staged_review_required"' in staged
+        assert "Оплата в магазині" in staged
+        assert '"user_name"' in staged and '"user_email"' in staged
+        assert calls == []
+
+        submitted = await atb_mcp.submit_pickup_order(
+            slot="19:00 - 20:00",
+            user_name="Test Buyer",
+            user_email="buyer@example.com",
+            confirm_purchase=True,
+        )
+        assert '"status": "submitted"' in submitted
+        assert calls == ["create:True"]
+
+        cancel_guard = await atb_mcp.cancel_order(order_id=999, confirm_cancel=False)
+        assert '"status": "confirmation_required"' in cancel_guard
+        assert calls == ["create:True"]
 
     asyncio.run(_run())

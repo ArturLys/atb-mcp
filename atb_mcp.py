@@ -133,7 +133,9 @@ mcp = FastMCP(
     "atb-mcp",
     instructions=(
         "Unofficial MCP for ATB Market (Ukraine) inventory search, category browsing, promos, "
-        "store pickup, cart management, time slots, and receipts. Never places final orders."
+        "store pickup, cart management, checkout slots, order tracking, and in-store cash checkout "
+        "('Оплата в магазині'). Always preview totals, shop, slot, and missing profile fields and get "
+        "explicit user confirmation before calling submit_pickup_order(confirm_purchase=True) or cancel_order(confirm_cancel=True)."
     ),
     lifespan=_lifespan,
 )
@@ -356,16 +358,50 @@ async def manage_cart(
         return f"ATB error: {exc}"
 
 
+def _atb_profile_identity(prof: Any, user_name: str, user_email: str) -> tuple[str, str, list[str]]:
+    data = prof.get("data", prof) if isinstance(prof, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    first = str(data.get("firstName") or "").strip()
+    last = str(data.get("lastName") or "").strip()
+    prof_name = f"{first} {last}".strip()
+    resolved_name = (user_name or os.environ.get("ATB_USER_NAME") or prof_name).strip()
+    resolved_email = (user_email or os.environ.get("ATB_USER_EMAIL") or str(data.get("email") or "")).strip()
+    missing: list[str] = []
+    if not resolved_name:
+        missing.append("user_name")
+    if "@" not in resolved_email:
+        missing.append("user_email")
+    return resolved_name, resolved_email, missing
+
+
 @mcp.tool()
 async def preview_checkout_and_slots(
     day: str = "today",
     city_id: int | None = None,
     shop_id: int | None = None,
 ) -> str:
-    """Preview ATB cart checkout metadata and available time slots for 'today' or 'tomorrow'."""
+    """Preview ATB cart checkout options, payment modes, profile readiness, and pickup slots."""
     try:
         client = _get_client()
+        cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
         rec = await client.get_receiving_method()
+        prof_missing: list[str] = ["user_name", "user_email"]
+        try:
+            _, _, prof_missing = _atb_profile_identity(await client.get_profile(), "", "")
+        except AtbError:
+            pass
+        if not cart.items:
+            return json.dumps(
+                {
+                    "status": "cart_empty",
+                    "note": "Add at least one item via manage_cart first; ATB /checkout/data and time slots require a non-empty cart.",
+                    "receiving": rec,
+                    "missing_profile_fields": prof_missing,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
         cd = await client.get_checkout_data(city_id=city_id, shop_id=shop_id)
         dates = cd.get("date") if isinstance(cd, dict) else {}
         ts = (dates or {}).get("tomorrowStart" if day == "tomorrow" else "todayStart")
@@ -380,9 +416,125 @@ async def preview_checkout_and_slots(
         return json.dumps(
             {
                 "receiving": rec,
+                "cart_items": len(cart.items),
+                "cart_summary": cart.summary,
                 "checkout_options": cd,
                 "day": day,
                 "time_slots": slots,
+                "packaging_options": {"default_bag": 1, "own_bag": 3},
+                "missing_profile_fields": prof_missing,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except (AtbError, ValueError) as exc:
+        return f"ATB error: {exc}"
+
+
+@mcp.tool()
+async def submit_pickup_order(
+    slot: str = "",
+    day: str = "today",
+    if_no_product: int | str = 1,
+    own_bag: bool = False,
+    paymethod: str = "cash",
+    user_name: str = "",
+    user_email: str = "",
+    note: str = "",
+    other_recipient_name: str | None = None,
+    other_recipient_phone: str | None = None,
+    city_id: int | None = None,
+    shop_id: int | None = None,
+    confirm_purchase: bool = False,
+) -> str:
+    """Stage or submit ATB store pickup ('Оплата в магазині'). Preview with confirm_purchase=False first."""
+    try:
+        client = _get_client()
+        cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
+        if not cart.items:
+            return "ATB error: Cart is empty. Add items with manage_cart before staging checkout."
+
+        rec = await client.get_receiving_method()
+        rec_id = int(rec.get("receivingMethodId", 1)) if isinstance(rec, dict) else 1
+        if rec_id != 1:
+            return (
+                f"ATB error: Account receivingMethodId={rec_id} is not pickup (1). "
+                "Call set_pickup_shop first."
+            )
+
+        cd = await client.get_checkout_data(city_id=city_id, shop_id=shop_id)
+        dates = cd.get("date") if isinstance(cd, dict) else {}
+        ts = (dates or {}).get("tomorrowStart" if day == "tomorrow" else "todayStart")
+        slots = await client.get_time_slots(
+            day=day,
+            check_data=ts,
+            delivery_service=1,
+            city_id=city_id,
+            shop_id=shop_id,
+        )
+        slot_list = slots if isinstance(slots, list) else []
+
+        prof: Any = {}
+        try:
+            prof = await client.get_profile()
+        except AtbError:
+            pass
+        r_name, r_email, missing_fields = _atb_profile_identity(prof, user_name, user_email)
+        is_other = bool((other_recipient_name or "").strip() or (other_recipient_phone or "").strip())
+
+        if not confirm_purchase:
+            return json.dumps(
+                {
+                    "status": "staged_review_required",
+                    "action_required": (
+                        "Ask user to confirm shop, items, total, payment ('Оплата в магазині'), "
+                        "pickup slot, replacement rule, and any missing user_name/user_email before calling submit_pickup_order(confirm_purchase=True)."
+                    ),
+                    "shop": {
+                        "cityId": rec.get("cityId") if isinstance(rec, dict) else city_id,
+                        "shopId": rec.get("oldShopId") if isinstance(rec, dict) else shop_id,
+                        "address": rec.get("shopAddress") if isinstance(rec, dict) else "",
+                    },
+                    "items": [
+                        {"code": i.productCode, "title": i.title, "qty": i.quantity, "price": i.newPrice or i.price}
+                        for i in cart.items
+                    ],
+                    "summary": cart.summary,
+                    "day": day,
+                    "requested_slot": slot or None,
+                    "available_slots": slot_list,
+                    "paymethod": paymethod,
+                    "paymethod_label": "Оплата в магазині" if paymethod == "cash" else paymethod,
+                    "if_no_product": client.normalize_if_no_product(if_no_product),
+                    "if_no_product_labels": (cd.get("if_no_product") if isinstance(cd, dict) else {}),
+                    "packaging": "own_bag (3)" if own_bag else "default_bag (1)",
+                    "missing_profile_fields": [] if is_other else missing_fields,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        payload = client.build_pickup_order_payload(
+            cd,
+            slot=slot,
+            day=day,
+            paymethod=paymethod,
+            if_no_product=if_no_product,
+            own_bag=own_bag,
+            user_name=r_name,
+            user_email=r_email,
+            note=note,
+            other_recipient_name=other_recipient_name,
+            other_recipient_phone=other_recipient_phone,
+            available_slots=slot_list,
+        )
+        res = await client.create_order(payload, confirm_purchase=True)
+        return json.dumps(
+            {
+                "status": "submitted",
+                "paymethod": paymethod,
+                "slot": payload["slot"],
+                "response": res,
             },
             ensure_ascii=False,
             indent=2,
@@ -393,18 +545,84 @@ async def preview_checkout_and_slots(
 
 @mcp.tool()
 async def get_orders_and_receipts(include_receipts: bool = True, limit: int = 10) -> str:
-    """Fetch active/completed ATB orders and recent digital e-receipts."""
+    """Fetch active/completed ATB orders (with status labels and pickup code) and digital receipts."""
     try:
         client = _get_client()
         act = await client.get_active_orders()
         comp = await client.get_completed_orders()
-        out: dict[str, Any] = {"active_orders": act, "completed_orders": comp}
+        status_map: dict[int, dict[str, str]] = {}
+        try:
+            st_raw = await client.get_order_statuses()
+            for row in (st_raw.get("statuses") or []) if isinstance(st_raw, dict) else []:
+                if isinstance(row, dict) and row.get("code") is not None:
+                    status_map[int(row["code"])] = {
+                        "label": str(row.get("label") or ""),
+                        "paymentLabel": str(row.get("paymentLabel") or ""),
+                    }
+        except AtbError:
+            pass
+        enriched_active = []
+        if isinstance(act, list):
+            for o in act:
+                oid = o.get("id") or o.get("orderId") if isinstance(o, dict) else None
+                detail = o
+                if oid is not None:
+                    try:
+                        detail = await client.get_active_order(oid)
+                    except AtbError:
+                        detail = o
+                if isinstance(detail, dict) and str(detail.get("status") or "").isdigit():
+                    st_code = int(detail["status"])
+                    if st_code in status_map:
+                        detail = {**detail, "status_info": status_map[st_code]}
+                enriched_active.append(detail)
+        out: dict[str, Any] = {
+            "active_orders": enriched_active if isinstance(act, list) else act,
+            "completed_orders": comp,
+            "status_legend": status_map,
+        }
         if include_receipts:
             try:
                 out["receipts"] = await client.get_receipts(limit=limit)
             except AtbError as exc:
                 out["receipts_note"] = str(exc)
         return json.dumps(out, ensure_ascii=False, indent=2)
+    except (AtbError, ValueError) as exc:
+        return f"ATB error: {exc}"
+
+
+@mcp.tool()
+async def cancel_order(
+    order_id: int | str = "",
+    reason: int | str | None = None,
+    text: str = "",
+    confirm_cancel: bool = False,
+) -> str:
+    """List ATB cancel reasons or cancel an active order when confirm_cancel=True after approval."""
+    try:
+        client = _get_client()
+        reasons: Any = None
+        reasons_error: str | None = None
+        try:
+            reasons = await client.get_cancel_reasons()
+        except AtbError as exc:
+            reasons_error = str(exc)
+
+        if not confirm_cancel or not str(order_id).strip():
+            return json.dumps(
+                {
+                    "status": "confirmation_required",
+                    "order_id": order_id or None,
+                    "cancel_reasons": reasons,
+                    "reasons_note": reasons_error,
+                    "note": "Call again with confirm_cancel=True only after user explicitly confirms canceling this ATB order.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        res = await client.cancel_order(order_id, reason=reason, text=text, confirm_cancel=True)
+        return json.dumps({"status": "canceled", "order_id": order_id, "response": res}, ensure_ascii=False, indent=2)
     except (AtbError, ValueError) as exc:
         return f"ATB error: {exc}"
 

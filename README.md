@@ -3,7 +3,7 @@
 Unofficial **Model Context Protocol (MCP)** server for **ATB Market** (Ukraine), powered by [`atb-api`](https://github.com/ArturLys/atb-api). Gives Claude and other AI assistants fast search across ATB stores, normalized UAH/kg unit prices, promo campaigns, cart management, pickup slot previews, and order history using pure HTTP (~40 MB RAM).
 
 > **Educational & Community Wrapper**
-> Built as an unofficial integration over ATB's mobile APIs (`curl_cffi` TLS impersonation + OIDC PKCE). Upstream API changes or Cloudflare rule updates can break calls at any time; tools surface explicit HTTP/auth errors gracefully. Strictly never submits real checkout orders or payments.
+> Built as an unofficial integration over ATB's mobile APIs (`curl_cffi` TLS impersonation + OIDC PKCE). Upstream API changes or Cloudflare rule updates can break calls at any time; tools surface explicit HTTP/auth errors gracefully. Pickup checkout (`submit_pickup_order`) and cancellation (`cancel_order`) default to staging/preview (`confirm_purchase=False`) and refuse to mutate real orders without explicit confirmation flags.
 
 ## Tools
 
@@ -17,8 +17,10 @@ Unofficial **Model Context Protocol (MCP)** server for **ATB Market** (Ukraine),
 | `find_shops` | Search ATB stores by city/street or list pickup shops in a `city_id` | No |
 | `set_pickup_shop` | Pin `city_id` / `shop_id` locally and sync active server self-pickup location | Yes (for server sync) |
 | `manage_cart` | View, add, update (`quantity=0` removes), or clear the live ATB shopping cart | Yes |
-| `preview_checkout_and_slots` | Read cart checkout options (`if_no_product`, pay methods) and pickup time slots | Yes |
-| `get_orders_and_receipts` | Read active/completed orders and digital e-receipts | Yes |
+| `preview_checkout_and_slots` | Preview cart checkout metadata (`if_no_product`, `cash` paymethod), profile readiness, and slots | Yes |
+| `submit_pickup_order` | Stage or submit ATB store pickup (`paymethod="cash"` / `Оплата в магазині`) behind `confirm_purchase=True` | Yes |
+| `get_orders_and_receipts` | Read active/completed orders (with Ukrainian status labels + pickup codes) and e-receipts | Yes |
+| `cancel_order` | Inspect ATB cancel reasons or cancel an order behind `confirm_cancel=True` | Yes |
 
 ## Quick Setup
 
