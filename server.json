@@ -1,0 +1,43 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ArturLys/atb-mcp",
+  "description": "Unofficial lightweight MCP server for ATB Market grocery search, store discovery, promos, cart, and receipts",
+  "repository": {
+    "url": "https://github.com/ArturLys/atb-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "atb-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "ATB_CITY_ID",
+          "description": "Default ATB cityId for catalog, search, and store pickup",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "ATB_SHOP_ID",
+          "description": "Default ATB shop.id for store pricing, availability, and search location",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "ATB_TOKEN",
+          "description": "Optional ATB OAuth Bearer token (or authenticate locally via atb login)",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

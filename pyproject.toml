@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atb-mcp"
+version = "0.1.0"
+description = "Unofficial lightweight MCP server for ATB Market search, store pickup, promos, cart management, and receipts"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Artur Lys" }]
+keywords = ["mcp", "mcp-server", "atb", "atbmarket", "grocery", "ukraine", "shopping", "claude"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "mcp>=1.2,<2",
+    "atb-api @ git+https://github.com/ArturLys/atb-api.git",
+]
+
+[project.urls]
+Homepage = "https://github.com/ArturLys/atb-mcp"
+Repository = "https://github.com/ArturLys/atb-mcp"
+
+[project.scripts]
+atb-mcp = "atb_mcp:main"
+
+[tool.setuptools]
+py-modules = ["atb_mcp"]
