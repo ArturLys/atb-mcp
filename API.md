@@ -29,5 +29,5 @@ Each shop object has two IDs:
 
 ## Endpoints Covered
 - Discovery: `GET /shopsaddresses`, `POST /receiving/get-pickup-shops`, `GET /catalog/list`, `GET /catalog/{id}`, `GET /promo/actions`, `GET /product/{productCode}/extended`
-- Cart & Checkout Preview: `GET /cart`, `POST /cart`, `POST /cart/clear`, `POST /receiving/set-self-pickup`, `GET /receiving/user-receiving-method`, `GET /checkout/data`, `GET /checkout/time-slots?checkData=<ts>&deliveryService=1`
-- Orders & Receipts: `GET /orders/active`, `GET /orders/completed`, `POST {CHECKS}/getReceipts`
+- Cart & Checkout: `GET /cart`, `POST /cart`, `GET /cart/clear`, `POST /receiving/set-self-pickup`, `GET /receiving/user-receiving-method`, `GET /checkout/data`, `GET /checkout/time-slots?checkData=<ts>&deliveryService=1`, `POST /checkout`
+- Profile, Orders & Receipts: `GET https://clientstorage.atbmarket.com/UserInfo`, `GET /orders/statuses`, `GET /orders/active`, `GET /orders/active/{id}`, `GET /orders/completed`, `GET /cabinet/get-cancel-payd-reasons`, `POST /cabinet/cancel-order`, `POST {CHECKS}/getReceipts`

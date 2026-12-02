@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ArturLys/atb-mcp",
-  "description": "Unofficial lightweight MCP server for ATB Market grocery search, store discovery, promos, cart, and receipts",
+  "description": "Unofficial lightweight MCP server for ATB Market (Ukraine) grocery search, store pickup, promos, cart, slots, confirmed cash-on-pickup orders, and receipts",
   "repository": {
     "url": "https://github.com/ArturLys/atb-mcp",
     "source": "github"
@@ -35,6 +35,20 @@
           "description": "Optional ATB OAuth Bearer token (or authenticate locally via atb login)",
           "isRequired": false,
           "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "ATB_USER_NAME",
+          "description": "Optional default recipient name for ATB pickup checkout when ATB UserInfo profile has none",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "ATB_USER_EMAIL",
+          "description": "Optional default recipient email for ATB pickup checkout when ATB UserInfo profile has none",
+          "isRequired": false,
+          "isSecret": false,
           "format": "string"
         }
       ]

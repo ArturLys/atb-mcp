@@ -49,12 +49,22 @@ def test_keyless_stdio_boot_and_list_tools(tmp_path: Path) -> None:
                     "set_pickup_shop",
                     "manage_cart",
                     "preview_checkout_and_slots",
+                    "get_account_profile",
                     "submit_pickup_order",
                     "get_orders_and_receipts",
                     "cancel_order",
                 }.issubset(names)
                 for t in tools_resp.tools:
-                    assert t.description and len(t.description) < 220
+                    # Glama TDQS: say when to use it, describe every parameter, declare side effects.
+                    assert t.description and 120 < len(t.description) < 700, t.name
+                    assert t.annotations is not None and t.annotations.readOnlyHint is not None, t.name
+                    for pname, prop in t.inputSchema.get("properties", {}).items():
+                        assert prop.get("description"), f"{t.name}.{pname} has no description"
+
+                prompts_resp = await session.list_prompts()
+                assert {"shop_atb_list", "prepare_atb_pickup"}.issubset({p.name for p in prompts_resp.prompts})
+                resources_resp = await session.list_resources()
+                assert any(str(r.uri) == "atb://guide/pickup-rules" for r in resources_resp.resources)
 
                 # Keyless search works cleanly
                 res = await session.call_tool("search_products", {"query": "молоко", "limit": 3})
@@ -116,6 +126,9 @@ def test_submit_pickup_order_and_cancel_safeguards(monkeypatch) -> None:
             async def get_profile(self):  # type: ignore[no-untyped-def]
                 return {"firstName": "", "email": ""}
 
+            async def get_order_statuses(self):  # type: ignore[no-untyped-def]
+                return {"statuses": [{"code": 1, "label": "Новий"}]}
+
             def normalize_if_no_product(self, val):  # type: ignore[no-untyped-def]
                 return 1
 
@@ -155,5 +168,9 @@ def test_submit_pickup_order_and_cancel_safeguards(monkeypatch) -> None:
         cancel_guard = await atb_mcp.cancel_order(order_id=999, confirm_cancel=False)
         assert '"status": "confirmation_required"' in cancel_guard
         assert calls == ["create:True"]
+
+        prof = await atb_mcp.get_account_profile()
+        assert '"profile_ready": false' in prof
+        assert '"user_name"' in prof and '"statuses"' in prof
 
     asyncio.run(_run())

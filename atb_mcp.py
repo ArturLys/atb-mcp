@@ -9,9 +9,11 @@ import os
 import re
 import warnings
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import AliasChoices, BaseModel, Field
 
 warnings.filterwarnings("ignore", message=".*Proactor event loop.*")
 
@@ -141,15 +143,59 @@ mcp = FastMCP(
 )
 
 
-@mcp.tool()
+# Shared parameter types: every tool argument carries its own schema description.
+Format = Annotated[
+    Literal["md", "json", "html"],
+    Field(description="Output format: 'md' (compact Markdown table, best for reasoning), 'json' (raw fields), 'html' (standalone page for a human)."),
+]
+ShopId = Annotated[
+    int | None,
+    Field(description="ATB shop.id (e.g. 1679) to scope prices and stock. Omit to use the pinned shop from set_pickup_shop / ATB_SHOP_ID."),
+]
+CityId = Annotated[
+    int | None,
+    Field(description="ATB cityId (e.g. 433 = Lviv). Omit to use the pinned city. Must match the city of shop_id."),
+]
+Day = Annotated[
+    Literal["today", "tomorrow"],
+    Field(description="Pickup day. ATB only offers slots for today and tomorrow."),
+]
+
+_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+
+
+class CartLine(BaseModel):
+    """One cart line for manage_cart."""
+
+    productCode: str = Field(
+        validation_alias=AliasChoices("productCode", "code", "id"),
+        description="ATB product code from search_products / get_product (the `Code` column).",
+    )
+    quantity: float = Field(
+        1,
+        description="Target quantity (pieces, or kg for weighted goods). Sets the line to this value; 0 removes it.",
+    )
+    comment: str = Field("", description="Optional note for the picker, e.g. 'riper bananas'.")
+
+
+def _cart_lines(items: list[Any]) -> list[CartLine]:
+    """Accept validated lines or plain dicts (direct Python callers skip MCP validation)."""
+    return [x if isinstance(x, CartLine) else CartLine.model_validate(x) for x in items]
+
+
+@mcp.tool(title="Search ATB products", annotations=_READ)
 async def search_products(
-    query: str,
-    shop_id: int | None = None,
-    page: int = 1,
-    limit: int = 20,
-    format: str = "md",
+    query: Annotated[str, Field(description="Product search text in Ukrainian or English, e.g. 'філе куряче' or 'rice'.")],
+    shop_id: ShopId = None,
+    page: Annotated[int, Field(ge=1, description="1-based results page.")] = 1,
+    limit: Annotated[int, Field(ge=1, le=100, description="Items per page.")] = 20,
+    format: Format = "md",
 ) -> str:
-    """Search ATB store products via multisearch with price, UAH/kg unit cost, promo badge, and stock."""
+    """Search one ATB store for a single product query; returns price, UAH/kg or UAH/L unit price, ATB Card / promo badge, stock and product code.
+
+    Use for one item. For a shopping list of several items use search_multi (one call, concurrent);
+    for full details on a known code use get_product. Read-only, works without login.
+    """
     try:
         client = _get_client()
         sid = shop_id or client.session.shop_id
@@ -164,13 +210,21 @@ async def search_products(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(title="Search a shopping list at ATB", annotations=_READ)
 async def search_multi(
-    queries: list[str],
-    shop_id: int | None = None,
-    limit_per_query: int = 5,
+    queries: Annotated[
+        list[str],
+        Field(min_length=1, description="One search text per list item, e.g. ['рис', 'філе куряче', 'яйця']. Items past the first 20 are ignored."),
+    ],
+    shop_id: ShopId = None,
+    limit_per_query: Annotated[int, Field(ge=1, le=20, description="Top matches returned per query.")] = 5,
 ) -> str:
-    """Search up to 20 ATB items concurrently in one call for fast price comparison."""
+    """Search a whole shopping list (up to 20 queries) at one ATB store in a single concurrent call.
+
+    Prefer this over repeated search_products when pricing a list or comparing against another store.
+    Returns a short section per query (title, price, unit price, badge, stock, code); a failed query
+    shows its error inline without failing the rest. Read-only, works without login.
+    """
     try:
         client = _get_client()
         sid = shop_id or client.session.shop_id
@@ -200,15 +254,23 @@ async def search_multi(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(title="Browse ATB categories", annotations=_READ)
 async def browse_categories(
-    category_id: int | None = None,
-    page: int = 1,
-    city_id: int | None = None,
-    shop_id: int | None = None,
-    format: str = "md",
+    category_id: Annotated[
+        int | None,
+        Field(description="Omit to get the category tree with ids. Pass an id from that tree to list the products inside it."),
+    ] = None,
+    page: Annotated[int, Field(ge=1, description="1-based page of products (only used with category_id).")] = 1,
+    city_id: CityId = None,
+    shop_id: ShopId = None,
+    format: Format = "md",
 ) -> str:
-    """List ATB category tree, or inspect live items with ATB Card prices inside category_id."""
+    """Browse ATB's catalog by aisle instead of by keyword.
+
+    Two modes: without category_id returns the full category tree (ids and names); with category_id
+    returns that category's products for the shop, paged, with ATB Card prices and stock. Use it when
+    the user wants to see what an aisle has; use search_products when they name a product. Read-only.
+    """
     try:
         client = _get_client()
         if category_id is None:
@@ -230,14 +292,19 @@ async def browse_categories(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(title="Get ATB product details", annotations=_READ)
 async def get_product(
-    product_code: str,
-    city_id: int | None = None,
-    shop_id: int | None = None,
-    format: str = "md",
+    product_code: Annotated[str, Field(description="ATB product code from a search or category result (the `Code` column), e.g. '158012'.")],
+    city_id: CityId = None,
+    shop_id: ShopId = None,
+    format: Format = "md",
 ) -> str:
-    """Fetch extended details (exact stock, ATB Card price, unit price, origin) by productCode."""
+    """Get full details for one ATB product you already have a code for.
+
+    Returns regular / promo / ATB Card price, unit price, exact stock count at the shop, sale step
+    (pieces or kg) and badge. Stock and price are per shop, so pass the shop you will order from.
+    Use search_products first if you only have a name. Read-only.
+    """
     try:
         client = _get_client()
         p = await client.get_product(product_code.strip(), city_id=city_id, shop_id=shop_id)
@@ -259,13 +326,18 @@ async def get_product(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(title="List ATB promo campaigns", annotations=_READ)
 async def get_promos(
-    city_id: int | None = None,
-    shop_id: int | None = None,
-    format: str = "md",
+    city_id: CityId = None,
+    shop_id: ShopId = None,
+    format: Annotated[Literal["md", "json"], Field(description="'md' for a readable list, 'json' for raw campaign data.")] = "md",
 ) -> str:
-    """List active ATB promotional campaigns for the selected store."""
+    """List the promo campaigns running at an ATB shop right now (e.g. '-20% on meat', 'Economy').
+
+    Campaign-level overview: use it to answer 'what's on sale'. Discounted items themselves show up
+    with badges and old prices in search_products / browse_categories. Falls back to the pinned shop;
+    read-only, works without login.
+    """
     try:
         client = _get_client()
         promos = await client.get_promotions(city_id=city_id, shop_id=shop_id)
@@ -276,16 +348,21 @@ async def get_promos(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(title="Find ATB shops", annotations=_READ)
 async def find_shops(
-    city: str | None = None,
-    street: str | None = None,
-    pickup_only: bool = False,
-    city_id: int | None = None,
-    limit: int = 20,
-    format: str = "md",
+    city: Annotated[str | None, Field(description="City name to search, e.g. 'Львів'. Ignored when pickup_only=True (that mode uses city_id).")] = None,
+    street: Annotated[str | None, Field(description="Street fragment to filter by, e.g. 'Городоцька'.")] = None,
+    pickup_only: Annotated[bool, Field(description="True = only shops that accept online pickup orders in city_id. Use this before set_pickup_shop.")] = False,
+    city_id: CityId = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="Maximum shops returned.")] = 20,
+    format: Format = "md",
 ) -> str:
-    """Find ATB Market stores by city/street (set pickup_only=True with city_id for pickup locations)."""
+    """Find ATB shops and their ids (cityId, shop.id) by city and street.
+
+    Two modes: a general shop lookup by city/street name, or pickup_only=True to list the shops in a
+    cityId that take pickup orders. Feed the ids it returns into set_pickup_shop and the shop_id
+    parameters of other tools. Read-only, works without login.
+    """
     try:
         client = _get_client()
         if pickup_only:
@@ -305,9 +382,20 @@ async def find_shops(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
-async def set_pickup_shop(city_id: int, shop_id: int) -> str:
-    """Pin city_id and pickup shop_id in local config and update the live ATB receiving store."""
+@mcp.tool(
+    title="Set ATB pickup shop",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+)
+async def set_pickup_shop(
+    city_id: Annotated[int, Field(description="ATB cityId of the shop, from find_shops.")],
+    shop_id: Annotated[int, Field(description="ATB shop.id that accepts pickup, from find_shops(pickup_only=True).")],
+) -> str:
+    """Make a shop the default for every other tool and, when logged in, the account's pickup shop.
+
+    Saves city_id/shop_id to the local session file. With a login it also switches the ATB account to
+    'Самовивіз' at that shop (the same as picking a shop in the app), which submit_pickup_order requires.
+    Safe to repeat; does not touch the cart. Get the ids from find_shops first.
+    """
     try:
         client = _get_client()
         client.session.city_id = city_id
@@ -329,27 +417,39 @@ async def set_pickup_shop(city_id: int, shop_id: int) -> str:
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Manage the ATB cart",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
+)
 async def manage_cart(
-    action: str = "get",
-    items: list[dict[str, Any]] | None = None,
-    clear: bool = False,
-    city_id: int | None = None,
-    shop_id: int | None = None,
-    format: str = "md",
+    action: Annotated[
+        Literal["get", "set", "add", "update"],
+        Field(description="'get' reads the cart. 'set' (aliases 'add', 'update') writes each line in items to its quantity."),
+    ] = "get",
+    items: Annotated[
+        list[CartLine] | None,
+        Field(description="Lines to write when action is 'set'. Quantities are absolute, not added; quantity 0 removes the line."),
+    ] = None,
+    clear: Annotated[bool, Field(description="True empties the whole cart first (before writing items). Cannot be undone.")] = False,
+    city_id: CityId = None,
+    shop_id: ShopId = None,
+    format: Annotated[Literal["md", "json"], Field(description="'md' for a readable cart, 'json' for raw lines and totals.")] = "md",
 ) -> str:
-    """Read, add/update/remove items, or clear the live ATB cart (never places orders)."""
+    """Read or change the logged-in user's live ATB cart (the same cart the phone app shows). Never places an order.
+
+    Returns the cart after changes: lines, quantities, prices, total. Needs login. clear=True and
+    quantity 0 delete lines. After the cart is right, preview_checkout_and_slots shows pickup slots and
+    submit_pickup_order places the order.
+    """
     try:
         client = _get_client()
         if clear:
             await client.clear_cart(city_id=city_id, shop_id=shop_id)
-        if action in ("set", "add", "update") and items:
-            for item in items:
-                code = item.get("productCode") or item.get("code") or item.get("id")
-                qty = item.get("quantity", 1)
-                comment = str(item.get("comment") or "")
-                if code is not None:
-                    await client.modify_cart(code, qty, comment=comment, city_id=city_id, shop_id=shop_id)
+        if action != "get" and items:
+            for item in _cart_lines(items):
+                await client.modify_cart(
+                    item.productCode, item.quantity, comment=item.comment, city_id=city_id, shop_id=shop_id
+                )
         cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
         if format == "json":
             return json.dumps(cart.model_dump(mode="json"), ensure_ascii=False, indent=2)
@@ -375,13 +475,19 @@ def _atb_profile_identity(prof: Any, user_name: str, user_email: str) -> tuple[s
     return resolved_name, resolved_email, missing
 
 
-@mcp.tool()
+@mcp.tool(title="Preview ATB checkout and pickup slots", annotations=_READ)
 async def preview_checkout_and_slots(
-    day: str = "today",
-    city_id: int | None = None,
-    shop_id: int | None = None,
+    day: Day = "today",
+    city_id: CityId = None,
+    shop_id: ShopId = None,
 ) -> str:
-    """Preview ATB cart checkout options, payment modes, profile readiness, and pickup slots."""
+    """Show what checkout would look like for the current ATB cart, without ordering anything.
+
+    Returns the pickup shop, cart total, payment methods ('cash' = Оплата в магазині), missing-item
+    options, free 1-hour pickup slots for the chosen day, and which profile fields (name, email) are
+    still blank. Needs login and a non-empty cart (fill it with manage_cart). Use it to plan;
+    submit_pickup_order(confirm_purchase=False) gives the final staged review.
+    """
     try:
         client = _get_client()
         cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
@@ -431,23 +537,39 @@ async def preview_checkout_and_slots(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Place an ATB pickup order",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
+)
 async def submit_pickup_order(
-    slot: str = "",
-    day: str = "today",
-    if_no_product: int | str = 1,
-    own_bag: bool = False,
-    paymethod: str = "cash",
-    user_name: str = "",
-    user_email: str = "",
-    note: str = "",
-    other_recipient_name: str | None = None,
-    other_recipient_phone: str | None = None,
-    city_id: int | None = None,
-    shop_id: int | None = None,
-    confirm_purchase: bool = False,
+    slot: Annotated[str, Field(description="Pickup window exactly as listed in available_slots, e.g. '13:00 - 14:00'. Required when confirm_purchase=True.")] = "",
+    day: Day = "today",
+    if_no_product: Annotated[
+        Literal[1, 2, 3, "replace", "remove", "call"],
+        Field(description="If an item is out of stock: 1/'replace' = swap for similar without calling (Не дзвонити), 2/'remove' = drop it, 3/'call' = phone the user."),
+    ] = 1,
+    own_bag: Annotated[bool, Field(description="True = user brings their own bag; False = ATB packs in its bag.")] = False,
+    paymethod: Annotated[Literal["cash"], Field(description="Only 'cash' (Оплата в магазині): pay at the till on pickup. Online payment is not supported.")] = "cash",
+    user_name: Annotated[str, Field(description="Recipient name. Needed only if the ATB profile has none (see missing_profile_fields).")] = "",
+    user_email: Annotated[str, Field(description="Recipient email. Needed only if the ATB profile has none (see missing_profile_fields).")] = "",
+    note: Annotated[str, Field(description="Optional comment for the store.")] = "",
+    other_recipient_name: Annotated[str | None, Field(description="Set only when someone else collects the order.")] = None,
+    other_recipient_phone: Annotated[str | None, Field(description="That person's phone, +380XXXXXXXXX.")] = None,
+    city_id: CityId = None,
+    shop_id: ShopId = None,
+    confirm_purchase: Annotated[
+        bool,
+        Field(description="False (default) = dry run that returns the full order for review. True = really place it; only after the user approved that exact review."),
+    ] = False,
 ) -> str:
-    """Stage or submit ATB store pickup ('Оплата в магазині'). Preview with confirm_purchase=False first."""
+    """Place the current ATB cart as a pickup order, paid in cash at the shop. Two steps.
+
+    1) Call with confirm_purchase=False: nothing is sent; returns shop, items, total, available slots,
+    payment and missing profile fields for the user to approve. 2) After an explicit yes, call again
+    with the same arguments plus a slot and confirm_purchase=True: this creates a real order that the
+    shop starts picking (online cancel is not always allowed). Needs login, a non-empty cart and
+    an account set to pickup (set_pickup_shop).
+    """
     try:
         client = _get_client()
         cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
@@ -543,9 +665,16 @@ async def submit_pickup_order(
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
-async def get_orders_and_receipts(include_receipts: bool = True, limit: int = 10) -> str:
-    """Fetch active/completed ATB orders (with status labels and pickup code) and digital receipts."""
+@mcp.tool(title="Get ATB orders and receipts", annotations=_READ)
+async def get_orders_and_receipts(
+    include_receipts: Annotated[bool, Field(description="Also fetch digital till receipts (needs a loyalty card linked; otherwise a note explains why none came back).")] = True,
+    limit: Annotated[int, Field(ge=1, le=100, description="Maximum receipts to fetch (newest first). Orders are not limited.")] = 10,
+) -> str:
+    """Show the user's ATB orders: active ones (status in Ukrainian, slot, pickup code to show at the till) and completed ones, plus recent receipts.
+
+    Use after submit_pickup_order to tell the user when and how to collect, or to look at past
+    purchases. Needs login. Read-only; to cancel use cancel_order.
+    """
     try:
         client = _get_client()
         act = await client.get_active_orders()
@@ -591,14 +720,60 @@ async def get_orders_and_receipts(include_receipts: bool = True, limit: int = 10
         return f"ATB error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(title="Get ATB account profile and receiving info", annotations=_READ)
+async def get_account_profile() -> str:
+    """Read the logged-in ATB Market profile, active pickup shop/method, and order status legend.
+
+    Checks whether recipient name and email are filled on ATB's UserInfo service (so submit_pickup_order
+    knows whether to ask for user_name/user_email), returns the server's active receiving method,
+    and lists Ukrainian order status codes. Use before checkout or outside checkout preview. Read-only, needs login.
+    """
+    try:
+        client = _get_client()
+        prof = await client.get_profile()
+        r_name, r_email, missing = _atb_profile_identity(prof, "", "")
+        rec: Any = None
+        try:
+            rec = await client.get_receiving_method()
+        except AtbError:
+            pass
+        statuses: Any = None
+        try:
+            statuses = await client.get_order_statuses()
+        except AtbError:
+            pass
+        return json.dumps(
+            {
+                "profile_ready": not missing,
+                "missing_profile_fields": missing,
+                "has_user_name": bool(r_name),
+                "has_user_email": "@" in r_email,
+                "receiving_method": rec,
+                "order_statuses": statuses,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except (AtbError, ValueError) as exc:
+        return f"ATB error: {exc}"
+
+
+@mcp.tool(
+    title="Cancel an ATB order",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
+)
 async def cancel_order(
-    order_id: int | str = "",
-    reason: int | str | None = None,
-    text: str = "",
-    confirm_cancel: bool = False,
+    order_id: Annotated[int | str, Field(description="Active order id from get_orders_and_receipts. Leave empty to just list cancel reasons.")] = "",
+    reason: Annotated[int | str | None, Field(description="Reason id from the cancel_reasons list this tool returns.")] = None,
+    text: Annotated[str, Field(description="Optional free-text explanation sent with the cancellation.")] = "",
+    confirm_cancel: Annotated[bool, Field(description="False (default) = only returns the reasons list and asks for confirmation. True = really cancel.")] = False,
 ) -> str:
-    """List ATB cancel reasons or cancel an active order when confirm_cancel=True after approval."""
+    """Cancel an active ATB order. Two steps, and cancelling cannot be undone.
+
+    1) Call without confirm_cancel: nothing changes; returns ATB's cancel reasons. 2) After the user
+    explicitly agrees, call with order_id, a reason id and confirm_cancel=True. ATB has been answering
+    online cancellation with HTTP 403; if that happens, the user has to contact the shop.
+    """
     try:
         client = _get_client()
         reasons: Any = None
@@ -625,6 +800,70 @@ async def cancel_order(
         return json.dumps({"status": "canceled", "order_id": order_id, "response": res}, ensure_ascii=False, indent=2)
     except (AtbError, ValueError) as exc:
         return f"ATB error: {exc}"
+
+
+@mcp.resource(
+    "atb://guide/pickup-rules",
+    name="atb_pickup_rules",
+    title="ATB Pickup Checkout Rules",
+    description="Reference guide for ATB Market self-pickup slots, packaging codes, missing-item codes, and status flow.",
+    mime_type="application/json",
+)
+def atb_pickup_rules_resource() -> str:
+    """Return structured checkout constraints and enum meanings for ATB Market pickup orders."""
+    return json.dumps(
+        {
+            "receivingMethodId_pickup": 1,
+            "paymethod_supported_in_mcp": {"cash": "Оплата в магазині (pay at pickup till)"},
+            "requires_non_empty_cart_for_slots": True,
+            "days": ["today", "tomorrow"],
+            "if_no_product": {
+                1: "Замінити товар на аналогічний та не телефонувати (replace without calling)",
+                2: "Видалити товар (remove missing item)",
+                3: "Зателефонувати мені (call recipient)",
+            },
+            "packaging": {"default_bag": 1, "own_bag": 3},
+            "two_step_gate": "Call submit_pickup_order(confirm_purchase=False) first; submit only after explicit user confirmation.",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.prompt(
+    name="shop_atb_list",
+    title="Optimize ATB Shopping List",
+    description="Search a multi-item grocery list at ATB Market, compare unit prices (UAH/kg or UAH/L), and check promos.",
+)
+def shop_atb_list_prompt(
+    items_query: Annotated[str, Field(description="Comma-separated grocery items to price and compare, e.g. 'молоко, яйця, тунець, гречка'.")],
+) -> str:
+    """Prompt template guiding batch search, unit-price ranking, and cart staging at ATB."""
+    return (
+        f"Compare prices at the pinned ATB Market store for these items: {items_query}.\n"
+        "1. Call search_multi in one batch call.\n"
+        "2. Check ATB Card prices, unit prices (UAH/kg or UAH/L), and stock.\n"
+        "3. Call get_product for top candidates that show low/unclear stock.\n"
+        "4. Summarize best picks and ask before adding to manage_cart or staging submit_pickup_order(confirm_purchase=False)."
+    )
+
+
+@mcp.prompt(
+    name="prepare_atb_pickup",
+    title="Prepare ATB Cash Pickup",
+    description="Inspect ATB cart, pickup time slots, and profile readiness before confirming cash-in-store checkout.",
+)
+def prepare_atb_pickup_prompt(
+    day: Annotated[str, Field(description="Target pickup day: 'today' or 'tomorrow'.")] = "today",
+) -> str:
+    """Prompt template for safe two-step ATB Market cash pickup staging."""
+    return (
+        f"Prepare an ATB Market pickup order for {day} with cash payment in store ('Оплата в магазині').\n"
+        "1. Call manage_cart(action='get') and get_account_profile().\n"
+        f"2. Call submit_pickup_order(day='{day}', if_no_product=1, paymethod='cash', confirm_purchase=False).\n"
+        "3. Present exact items, total UAH, available 1-hour slots, replacement rule, and any missing user_name/user_email.\n"
+        "4. Never pass confirm_purchase=True until the user explicitly confirms."
+    )
 
 
 def main() -> None:
