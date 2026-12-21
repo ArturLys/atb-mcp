@@ -15,10 +15,17 @@ ATB's mobile backend spans several origins and requires `curl_cffi` TLS imperson
 - Target query parameters on catalog/cart/checkout endpoints: `cityId`, `shopId` (using `shop.id`, e.g., `1679`), `isOver18`
 
 ## Store ID Distinction (`id` vs `shopId`)
-Each shop object has two IDs:
+Each shop object has three numbers:
 - `shop.id` (e.g. `1679`): catalog, cart, checkout, and `multisearch.io` `location=`
-- `shop.shopId` (e.g. `101494`): expected by `POST /receiving/set-self-pickup`
-`atb-api` handles mapping `shop.id -> shop.shopId` transparently in `set_self_pickup`.
+- `shop.shopId` (e.g. `101494`, = 100000/200000 + `shop_num`): expected by `POST /receiving/set-self-pickup`; `/receiving/user-receiving-method` returns it as `shopId` and `shop.id` as `oldShopId`
+- `shop.shop_num` (e.g. `1494`): the number on the shop sign
+`atb-api` accepts `id` or `shopId` anywhere and takes the city from `GET /shopsaddresses` (`{"items": [...]}`, every shop with its city), so `cityId` never has to be passed alongside a shop.
+
+## Quirks
+- `GET /catalog/{id}` returns the whole category in one response and ignores `page`, `sort` and filters (the app filters and sorts on the phone); paging is local.
+- `api.multisearch.io` ignores `page`/`limit`/`offset`; `categories=N` caps hits per category group (default about 10 in total). Its prices lag the shop's own by about 2%, its `label` ("Хіт") is a badge, not a discount, and the pre-discount price is `oldprice`. Each hit's group `category.id` is a `/catalog/{id}`, which is where the real price and stock come from.
+- `GET /promo/actions` lists campaigns with 5 sample products; `GET /promo/actions/{id}?limit=N` adds `endDate` (midnight after the last day), `description` and up to N products.
+- `GET /cart` carries totals as top-level keys (`totalSum`, `dicsountSimple`, `minSumOrder`, ...), and line quantity as `inCartQuantity`.
 
 ## 5-Step OIDC PKCE Login Flow
 1. `POST /register/login` (`Authorization: Basic cmVnX3VzZXI6YmFzaWMqODhwYXNzd29yZCFwcm9kOTk=`, `{"phoneNumber": "+380..."}`) -> `{token}` (`smsToken`)
@@ -28,6 +35,6 @@ Each shop object has two IDs:
 5. `POST /auth/token` (`grant_type=authorization_code`, `code_verifier`) -> `{access_token, id_token}`
 
 ## Endpoints Covered
-- Discovery: `GET /shopsaddresses`, `POST /receiving/get-pickup-shops`, `GET /catalog/list`, `GET /catalog/{id}`, `GET /promo/actions`, `GET /product/{productCode}/extended`
+- Discovery: `GET /shopsaddresses`, `POST /receiving/get-pickup-shops`, `GET /catalog/list`, `GET /catalog/{id}`, `GET /promo/actions`, `GET /promo/actions/{id}`, `GET /product/{productCode}/extended`
 - Cart & Checkout: `GET /cart`, `POST /cart`, `GET /cart/clear`, `POST /receiving/set-self-pickup`, `GET /receiving/user-receiving-method`, `GET /checkout/data`, `GET /checkout/time-slots?checkData=<ts>&deliveryService=1`, `POST /checkout`
 - Profile, Orders & Receipts: `GET https://clientstorage.atbmarket.com/UserInfo`, `GET /orders/statuses`, `GET /orders/active`, `GET /orders/active/{id}`, `GET /orders/completed`, `GET /cabinet/get-cancel-payd-reasons`, `POST /cabinet/cancel-order`, `POST {CHECKS}/getReceipts`

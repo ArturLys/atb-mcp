@@ -9,13 +9,13 @@ Unofficial **Model Context Protocol (MCP)** server for **ATB Market** (Ukraine),
 
 | Tool | Purpose | Auth Required |
 |---|---|---|
-| `search_products` | Search ATB inventory via multisearch with price, UAH/kg or UAH/L unit cost, badges, and stock (`md`, `html`, `json`) | No (`shop_id` needed) |
+| `search_products` | Search one shop: the shop's own price, was-price on real discounts, UAH/kg or UAH/L, stock; `promo_only` for items on sale (`md`, `html`, `json`) | No (`shop_id` needed) |
 | `search_multi` | Search up to 20 items concurrently in one call for cross-store price comparison | No (`shop_id` needed) |
-| `browse_categories` | Inspect ATB's category tree or list items inside a category with ATB Card prices | No (`city_id` + `shop_id`) |
+| `browse_categories` | Inspect ATB's category tree or page through a category; `promo_only` for items on sale | No (`shop_id`) |
 | `get_product` | Fetch extended item info (`inStockQuantity`, `cardPrice`, old/new price, unit text) | No |
-| `get_promos` | List active ATB promotional campaigns for a store | No |
-| `find_shops` | Search ATB stores by city/street or list pickup shops in a `city_id` | No |
-| `set_pickup_shop` | Pin `city_id` / `shop_id` locally and sync active server self-pickup location | Yes (for server sync) |
+| `get_promos` | Active campaigns with their last day and first items, or every item of one campaign | No |
+| `find_shops` | Find shops by city name (typos tolerated) and street, or only pickup shops | No |
+| `set_pickup_shop` | Pin a `shop_id` locally and sync active server self-pickup location | Yes (for server sync) |
 | `manage_cart` | View, add, update (`quantity=0` removes), or clear the live ATB shopping cart | Yes |
 | `preview_checkout_and_slots` | Preview cart checkout metadata (`if_no_product`, `cash` paymethod), profile readiness, and slots | Yes |
 | `get_account_profile` | Read UserInfo readiness (`user_name`/`user_email`), active receiving shop, and status legend | Yes |

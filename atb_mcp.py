@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import warnings
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
@@ -18,10 +17,14 @@ from pydantic import AliasChoices, BaseModel, Field
 warnings.filterwarnings("ignore", message=".*Proactor event loop.*")
 
 from atb_api import AsyncAtbClient, AtbError, AtbProduct  # noqa: E402
+from atb_api.match import covers_query, norm  # noqa: E402
 from atb_api.render import (  # noqa: E402
     cart_to_markdown,
     categories_to_markdown,
     categories_to_html,
+    fmt_stock,
+    fmt_unit_price,
+    product_line,
     product_to_html,
     products_to_html,
     promos_to_markdown,
@@ -29,33 +32,30 @@ from atb_api.render import (  # noqa: E402
     shops_to_markdown,
 )
 
-_WEIGHT_RE = re.compile(
-    r"(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g|л|l|мл|ml)\b",
-    re.IGNORECASE,
-)
-
 
 def extract_unit_price(p: AtbProduct) -> str | None:
-    """Compute normalized UAH/kg or UAH/L from title weight/volume when available."""
-    price = p.current_price
-    if not price or price <= 0:
-        return None
-    m = _WEIGHT_RE.search(p.title or "")
-    if not m:
-        return None
-    qty = float(m.group(1).replace(",", "."))
-    u = m.group(2).lower()
-    if qty <= 0:
-        return None
-    if u in ("кг", "kg"):
-        return f"{price / qty:.2f} UAH/kg"
-    if u in ("г", "гр", "g"):
-        return f"{price / (qty / 1000.0):.2f} UAH/kg"
-    if u in ("л", "l"):
-        return f"{price / qty:.2f} UAH/L"
-    if u in ("мл", "ml"):
-        return f"{price / (qty / 1000.0):.2f} UAH/L"
+    """UAH/kg or UAH/L: weighed goods are priced per kg, packs by the size in the title."""
+    return fmt_unit_price(p)
+
+
+def _closest_note(products: list[AtbProduct], query: str) -> str | None:
+    if products and not any(covers_query(p, query) for p in products):
+        return f"_Nothing here matches every word of '{query}'; these are the closest matches._"
     return None
+
+
+def _pickup_view(rec: Any) -> Any:
+    """The account's receiving method with one shop id (the same shop_id every tool takes)."""
+    if not isinstance(rec, dict):
+        return rec
+    mid = rec.get("receivingMethodId")
+    return {
+        "method": "pickup" if str(mid) == "1" else f"receivingMethodId={mid}",
+        "shop_id": rec.get("oldShopId"),
+        "city_id": rec.get("cityId"),
+        "city": rec.get("shopCity") or rec.get("cityName"),
+        "address": rec.get("shopAddress"),
+    }
 
 
 def _format_products_ai(
@@ -82,23 +82,23 @@ def _format_products_ai(
         lines.append("_No matching items found._")
         return "\n".join(lines)
 
-    lines.append("| Title | Price | Unit Price | Card / Promo | Stock | Code |")
+    lines.append("| Title | Price | Unit Price | Discount | Stock | Code |")
     lines.append("|---|---:|---:|---|---|---|")
     for p in products:
         cur = p.current_price
-        price = f"{cur:.2f} UAH" if cur is not None else "—"
-        unit_p = extract_unit_price(p) or (p.pricePerUnitText or "—")
+        price = f"{'≈' if p.fromSearchIndex else ''}{cur:.2f} UAH" if cur is not None else "—"
         promo_parts = []
         if p.cardPrice and str(p.cardPrice) not in ("0", "0.0", "None", ""):
             promo_parts.append(f"ATB Card: {p.cardPrice}")
-        if p.discountText:
-            promo_parts.append(str(p.discountText))
-        if p.oldPrice and str(p.oldPrice) not in ("", str(p.newPrice)):
-            promo_parts.append(f"was {p.oldPrice}")
+        if p.was_price:
+            promo_parts.append(f"{p.discountText or ''} was {p.was_price:.2f}".strip())
         promo = " ".join(promo_parts) or "—"
-        stock = str(p.inStockQuantity) if p.inStockQuantity is not None else (p.stockStatus or "—")
-        safe_title = (p.title or "").replace("|", "/")
-        lines.append(f"| {safe_title} | {price} | {unit_p} | {promo} | {stock} | `{p.resolved_code}` |")
+        safe_title = (p.title or "").strip().replace("|", "/")
+        lines.append(
+            f"| {safe_title} | {price} | {extract_unit_price(p) or '—'} | {promo} | {fmt_stock(p) or '—'} | `{p.resolved_code}` |"
+        )
+    if any(p.fromSearchIndex for p in products):
+        lines.append("\n≈ = search-index price, not the shop's own (see the Stock column).")
     return "\n".join(lines)
 
 
@@ -136,7 +136,8 @@ mcp = FastMCP(
     instructions=(
         "Unofficial MCP for ATB Market (Ukraine) inventory search, category browsing, promos, "
         "store pickup, cart management, checkout slots, order tracking, and in-store cash checkout "
-        "('Оплата в магазині'). Always preview totals, shop, slot, and missing profile fields and get "
+        "('Оплата в магазині'). A shop is named by one shop_id everywhere (find_shops gives it; the city "
+        "follows from it). Always preview totals, shop, slot, and missing profile fields and get "
         "explicit user confirmation before calling submit_pickup_order(confirm_purchase=True) or cancel_order(confirm_cancel=True)."
     ),
     lifespan=_lifespan,
@@ -150,11 +151,15 @@ Format = Annotated[
 ]
 ShopId = Annotated[
     int | None,
-    Field(description="ATB shop.id (e.g. 1679) to scope prices and stock. Omit to use the pinned shop from set_pickup_shop / ATB_SHOP_ID."),
+    Field(description="ATB shop_id from find_shops (e.g. 1679); the 6-digit shopId (e.g. 101494) works too. Omit to use the pinned shop from set_pickup_shop / ATB_SHOP_ID."),
 ]
 CityId = Annotated[
     int | None,
-    Field(description="ATB cityId (e.g. 433 = Lviv). Omit to use the pinned city. Must match the city of shop_id."),
+    Field(description="ATB cityId (e.g. 433 = Lviv). Rarely needed: it is worked out from shop_id."),
+]
+PromoOnly = Annotated[
+    bool,
+    Field(description="True = only discounted items (price below its was-price), cheapest per kg / L first."),
 ]
 Day = Annotated[
     Literal["today", "tomorrow"],
@@ -189,23 +194,27 @@ async def search_products(
     shop_id: ShopId = None,
     page: Annotated[int, Field(ge=1, description="1-based results page.")] = 1,
     limit: Annotated[int, Field(ge=1, le=100, description="Items per page.")] = 20,
+    promo_only: PromoOnly = False,
     format: Format = "md",
 ) -> str:
-    """Search one ATB store for a single product query; returns price, UAH/kg or UAH/L unit price, ATB Card / promo badge, stock and product code.
+    """Search one ATB store for a single product query; returns the shop's price, UAH/kg or UAH/L unit price, real discount (was-price), stock and product code.
 
     Use for one item. For a shopping list of several items use search_multi (one call, concurrent);
     for full details on a known code use get_product. Read-only, works without login.
     """
     try:
         client = _get_client()
-        sid = shop_id or client.session.shop_id
-        total, items = await client.search_products(query, shop_id=sid, page=page, limit=limit)
-        return _format_products_ai(
+        _, sid = await client.resolve_target(None, shop_id)
+        total, items = await client.search_products(query, shop_id=sid, page=page, limit=limit, promo_only=promo_only)
+        pages = max(1, -(-total // limit))
+        out = _format_products_ai(
             items,
-            header=f"ATB Search: {query} ({total} total)",
+            header=f"ATB Search: {query}{' (on sale)' if promo_only else ''} ({total} found, page {page}/{pages})",
             store_label=f"shop:{sid}",
             output_format=format,
         )
+        note = _closest_note(items, query) if format == "md" else None
+        return f"{out}\n\n{note}" if note else out
     except (AtbError, ValueError) as exc:
         return f"ATB error: {exc}"
 
@@ -218,22 +227,23 @@ async def search_multi(
     ],
     shop_id: ShopId = None,
     limit_per_query: Annotated[int, Field(ge=1, le=20, description="Top matches returned per query.")] = 5,
+    promo_only: PromoOnly = False,
 ) -> str:
     """Search a whole shopping list (up to 20 queries) at one ATB store in a single concurrent call.
 
     Prefer this over repeated search_products when pricing a list or comparing against another store.
-    Returns a short section per query (title, price, unit price, badge, stock, code); a failed query
-    shows its error inline without failing the rest. Read-only, works without login.
+    Returns a short section per query (title, shop price, was-price, unit price, stock, code); a failed
+    query shows its error inline without failing the rest. Read-only, works without login.
     """
     try:
         client = _get_client()
-        sid = shop_id or client.session.shop_id
+        _, sid = await client.resolve_target(None, shop_id)
         batch = queries[:20]
         results = await asyncio.gather(
-            *(client.search_products(q, shop_id=sid, limit=limit_per_query) for q in batch),
+            *(client.search_products(q, shop_id=sid, limit=limit_per_query, promo_only=promo_only) for q in batch),
             return_exceptions=True,
         )
-        sections = [f"## ATB Batch Search (shop:{sid})"]
+        sections = [f"## ATB Batch Search{' (on sale)' if promo_only else ''} (shop:{sid})"]
         for q, res in zip(batch, results):
             sections.append(f"\n### {q}")
             if isinstance(res, Exception):
@@ -243,12 +253,10 @@ async def search_multi(
             if not items:
                 sections.append("_No matches found._")
                 continue
-            for p in items:
-                cur = f"{p.current_price:.2f} UAH" if p.current_price is not None else "—"
-                unit_p = extract_unit_price(p)
-                unit_s = f" ({unit_p})" if unit_p else ""
-                badge = f" [{p.discountText}]" if p.discountText else ""
-                sections.append(f"- **{p.title}** — {cur}{unit_s}{badge} ({p.stockStatus or '?'}) `code:{p.resolved_code}`")
+            note = _closest_note(items, q)
+            if note:
+                sections.append(note)
+            sections.extend(product_line(p) for p in items)
         return "\n".join(sections)
     except (AtbError, ValueError) as exc:
         return f"ATB error: {exc}"
@@ -261,6 +269,8 @@ async def browse_categories(
         Field(description="Omit to get the category tree with ids. Pass an id from that tree to list the products inside it."),
     ] = None,
     page: Annotated[int, Field(ge=1, description="1-based page of products (only used with category_id).")] = 1,
+    limit: Annotated[int, Field(ge=1, le=200, description="Products per page (only used with category_id).")] = 40,
+    promo_only: PromoOnly = False,
     city_id: CityId = None,
     shop_id: ShopId = None,
     format: Format = "md",
@@ -268,8 +278,8 @@ async def browse_categories(
     """Browse ATB's catalog by aisle instead of by keyword.
 
     Two modes: without category_id returns the full category tree (ids and names); with category_id
-    returns that category's products for the shop, paged, with ATB Card prices and stock. Use it when
-    the user wants to see what an aisle has; use search_products when they name a product. Read-only.
+    returns that category's products for the shop, paged, with discounts, unit prices and stock. Use it
+    when the user wants to see what an aisle has; use search_products when they name a product. Read-only.
     """
     try:
         client = _get_client()
@@ -281,11 +291,15 @@ async def browse_categories(
                 return categories_to_html(cats)
             return categories_to_markdown(cats)
 
-        items = await client.get_category_products(category_id, city_id=city_id, shop_id=shop_id, page=page)
+        _, sid = await client.resolve_target(city_id, shop_id)
+        items = await client.get_category_products(category_id, city_id=city_id, shop_id=sid)
+        if promo_only:
+            items = client.promo_view(items)
+        pages = max(1, -(-len(items) // limit))
         return _format_products_ai(
-            items,
-            header=f"ATB Category {category_id} (page {page})",
-            store_label=f"shop:{shop_id or client.session.shop_id}",
+            client.paginate(items, page, limit),
+            header=f"ATB Category {category_id}{' (on sale)' if promo_only else ''} (page {page}/{pages}, {len(items)} items)",
+            store_label=f"shop:{sid}",
             output_format=format,
         )
     except (AtbError, ValueError) as exc:
@@ -301,9 +315,9 @@ async def get_product(
 ) -> str:
     """Get full details for one ATB product you already have a code for.
 
-    Returns regular / promo / ATB Card price, unit price, exact stock count at the shop, sale step
-    (pieces or kg) and badge. Stock and price are per shop, so pass the shop you will order from.
-    Use search_products first if you only have a name. Read-only.
+    Returns the shop's price, was-price when discounted, ATB Card price, unit price (UAH/kg or UAH/L),
+    exact stock at the shop and sale step (pieces or kg). Stock and price are per shop, so pass the shop
+    you will order from. Use search_products first if you only have a name. Read-only.
     """
     try:
         client = _get_client()
@@ -314,11 +328,16 @@ async def get_product(
             return json.dumps(d, ensure_ascii=False, indent=2)
         if format == "html":
             return product_to_html(p)
-        unit_p = extract_unit_price(p) or p.pricePerUnitText or "—"
+        cur = p.current_price
+        price = f"{cur:.2f} UAH" if cur else "—"
+        if p.was_price:
+            price += f" (was {p.was_price:.2f}, {p.discountText or 'discounted'})"
+        if p.cardPrice and str(p.cardPrice) not in ("0", "0.0"):
+            price += f", ATB Card: {p.cardPrice}"
         return "\n".join([
-            f"## {p.title}",
-            f"- **Price**: {p.newPrice or p.oldPrice} UAH (old: {p.oldPrice or '—'}, ATB Card: {p.cardPrice or '—'}, badge: {p.discountText or '—'})",
-            f"- **Unit price**: {unit_p}",
+            f"## {p.title.strip()}",
+            f"- **Price**: {price}" + (" per kg" if p.is_weighed else ""),
+            f"- **Unit price**: {extract_unit_price(p) or '—'}",
             f"- **Stock**: {p.stockStatus or '—'} (qty: {p.inStockQuantity})",
             f"- **Code**: `{p.resolved_code}` | **Step**: {p.step} {p.quantityType or ''}",
         ])
@@ -328,21 +347,39 @@ async def get_product(
 
 @mcp.tool(title="List ATB promo campaigns", annotations=_READ)
 async def get_promos(
+    promo_id: Annotated[int | None, Field(description="Omit to list every campaign; pass a campaign id from that list to get all its items.")] = None,
+    items_per_promo: Annotated[int, Field(ge=0, le=20, description="Items shown under each campaign in the list (ignored with promo_id).")] = 5,
+    limit: Annotated[int, Field(ge=1, le=500, description="Items returned with promo_id.")] = 60,
     city_id: CityId = None,
     shop_id: ShopId = None,
     format: Annotated[Literal["md", "json"], Field(description="'md' for a readable list, 'json' for raw campaign data.")] = "md",
 ) -> str:
-    """List the promo campaigns running at an ATB shop right now (e.g. '-20% on meat', 'Economy').
+    """List the promo campaigns running at an ATB shop right now, each with its last day and first items.
 
-    Campaign-level overview: use it to answer 'what's on sale'. Discounted items themselves show up
-    with badges and old prices in search_products / browse_categories. Falls back to the pinned shop;
-    read-only, works without login.
+    With promo_id: that campaign's items at the shop, its description and last day. Use it to answer
+    'what's on sale'; search_products(promo_only=True) finds discounted items by name. Falls back to
+    the pinned shop; read-only, works without login.
     """
     try:
         client = _get_client()
-        promos = await client.get_promotions(city_id=city_id, shop_id=shop_id)
+        cid, sid = await client.resolve_target(city_id, shop_id)
+        if promo_id is not None:
+            pr = await client.get_promotion(promo_id, city_id=cid, shop_id=sid, limit=limit)
+            if format == "json":
+                return json.dumps(pr.model_dump(mode="json"), ensure_ascii=False, indent=2)
+            head = f"{pr.label} (through {pr.last_day}, {pr.totalProducts} items)" if pr.last_day else pr.label
+            table = _format_products_ai(pr.products, header=head, store_label=f"shop:{sid}")
+            return f"{table}\n\n{pr.description_text}" if pr.description_text else table
+        promos = await client.get_promotions(city_id=cid, shop_id=sid)
+        details = await asyncio.gather(
+            *(client.get_promotion(pr.id, city_id=cid, shop_id=sid, limit=max(1, items_per_promo)) for pr in promos),
+            return_exceptions=True,
+        )
+        promos = [d if not isinstance(d, Exception) else pr for pr, d in zip(promos, details)]
+        for pr in promos:
+            pr.products = pr.products[:items_per_promo]
         if format == "json":
-            return json.dumps([p.model_dump(mode="json") for p in promos], ensure_ascii=False, indent=2)
+            return json.dumps([pr.model_dump(mode="json", exclude={"description"}) for pr in promos], ensure_ascii=False, indent=2)
         return promos_to_markdown(promos)
     except (AtbError, ValueError) as exc:
         return f"ATB error: {exc}"
@@ -350,26 +387,27 @@ async def get_promos(
 
 @mcp.tool(title="Find ATB shops", annotations=_READ)
 async def find_shops(
-    city: Annotated[str | None, Field(description="City name to search, e.g. 'Львів'. Ignored when pickup_only=True (that mode uses city_id).")] = None,
+    city: Annotated[str | None, Field(description="City name, e.g. 'Старий Самбір'; typos are tolerated. Works in both modes.")] = None,
     street: Annotated[str | None, Field(description="Street fragment to filter by, e.g. 'Городоцька'.")] = None,
     pickup_only: Annotated[bool, Field(description="True = only shops that accept online pickup orders in city_id. Use this before set_pickup_shop.")] = False,
     city_id: CityId = None,
     limit: Annotated[int, Field(ge=1, le=200, description="Maximum shops returned.")] = 20,
     format: Format = "md",
 ) -> str:
-    """Find ATB shops and their ids (cityId, shop.id) by city and street.
+    """Find ATB shops and their shop_id (the id every other tool takes) by city name and street.
 
-    Two modes: a general shop lookup by city/street name, or pickup_only=True to list the shops in a
-    cityId that take pickup orders. Feed the ids it returns into set_pickup_shop and the shop_id
-    parameters of other tools. Read-only, works without login.
+    Two modes: any shop by city/street, or pickup_only=True for the shops that take online pickup
+    orders. Feed shop_id into set_pickup_shop and the shop_id parameters of other tools; the city is
+    worked out from it. Read-only, works without login.
     """
     try:
         client = _get_client()
         if pickup_only:
-            shops = await client.get_pickup_shops(city_id=city_id)
+            city_ids = [city_id] if city_id is not None else (await client.find_city_ids(city))[:3] if city else [None]
+            groups = await asyncio.gather(*(client.get_pickup_shops(city_id=c) for c in city_ids))
+            shops = [s for g in groups for s in g]
             if street:
-                sq = street.strip().lower()
-                shops = [s for s in shops if sq in s.street.lower()]
+                shops = [s for s in shops if norm(street) in norm(s.street)]
             shops = shops[:limit]
         else:
             shops = await client.find_shops(city=city, street=street, limit=limit)
@@ -387,32 +425,25 @@ async def find_shops(
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def set_pickup_shop(
-    city_id: Annotated[int, Field(description="ATB cityId of the shop, from find_shops.")],
-    shop_id: Annotated[int, Field(description="ATB shop.id that accepts pickup, from find_shops(pickup_only=True).")],
+    shop_id: Annotated[int, Field(description="shop_id of a pickup shop from find_shops(pickup_only=True); the 6-digit shopId works too.")],
+    city_id: CityId = None,
 ) -> str:
     """Make a shop the default for every other tool and, when logged in, the account's pickup shop.
 
     Saves city_id/shop_id to the local session file. With a login it also switches the ATB account to
     'Самовивіз' at that shop (the same as picking a shop in the app), which submit_pickup_order requires.
-    Safe to repeat; does not touch the cart. Get the ids from find_shops first.
+    Safe to repeat; does not touch the cart. Get the shop_id from find_shops first.
     """
     try:
         client = _get_client()
-        client.session.city_id = city_id
-        client.session.shop_id = shop_id
+        cid, sid = await client.resolve_target(city_id, shop_id)
+        client.session.city_id = cid
+        client.session.shop_id = sid
         client.session_store.save(client.session)
         if client._bearer_token:
-            res = await client.set_self_pickup(city_id=city_id, shop_id=shop_id)
-            return json.dumps(
-                {
-                    "cityId": res.get("cityId", city_id),
-                    "catalogShopId": res.get("oldShopId", shop_id),
-                    "pickupShopId": res.get("shopId"),
-                    "address": res.get("shopAddress"),
-                },
-                ensure_ascii=False,
-            )
-        return f"Saved local target city_id={city_id}, shop_id={shop_id} (guest mode; run 'atb login' to sync server pickup)."
+            res = await client.set_self_pickup(city_id=cid, shop_id=sid)
+            return json.dumps(_pickup_view({"receivingMethodId": 1, "cityId": cid, "oldShopId": sid, **(res if isinstance(res, dict) else {})}), ensure_ascii=False)
+        return f"Saved local target city_id={cid}, shop_id={sid} (guest mode; run 'atb login' to sync server pickup)."
     except (AtbError, ValueError) as exc:
         return f"ATB error: {exc}"
 
@@ -502,7 +533,7 @@ async def preview_checkout_and_slots(
                 {
                     "status": "cart_empty",
                     "note": "Add at least one item via manage_cart first; ATB /checkout/data and time slots require a non-empty cart.",
-                    "receiving": rec,
+                    "receiving": _pickup_view(rec),
                     "missing_profile_fields": prof_missing,
                 },
                 ensure_ascii=False,
@@ -521,8 +552,9 @@ async def preview_checkout_and_slots(
         )
         return json.dumps(
             {
-                "receiving": rec,
+                "receiving": _pickup_view(rec),
                 "cart_items": len(cart.items),
+                "cart_total": cart.total,
                 "cart_summary": cart.summary,
                 "checkout_options": cd,
                 "day": day,
@@ -612,15 +644,12 @@ async def submit_pickup_order(
                         "Ask user to confirm shop, items, total, payment ('Оплата в магазині'), "
                         "pickup slot, replacement rule, and any missing user_name/user_email before calling submit_pickup_order(confirm_purchase=True)."
                     ),
-                    "shop": {
-                        "cityId": rec.get("cityId") if isinstance(rec, dict) else city_id,
-                        "shopId": rec.get("oldShopId") if isinstance(rec, dict) else shop_id,
-                        "address": rec.get("shopAddress") if isinstance(rec, dict) else "",
-                    },
+                    "shop": _pickup_view(rec),
                     "items": [
                         {"code": i.productCode, "title": i.title, "qty": i.quantity, "price": i.newPrice or i.price}
                         for i in cart.items
                     ],
+                    "total": cart.total,
                     "summary": cart.summary,
                     "day": day,
                     "requested_slot": slot or None,
@@ -748,7 +777,7 @@ async def get_account_profile() -> str:
                 "missing_profile_fields": missing,
                 "has_user_name": bool(r_name),
                 "has_user_email": "@" in r_email,
-                "receiving_method": rec,
+                "receiving_method": _pickup_view(rec),
                 "order_statuses": statuses,
             },
             ensure_ascii=False,

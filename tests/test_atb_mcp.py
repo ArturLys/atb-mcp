@@ -20,6 +20,16 @@ def test_extract_unit_price() -> None:
     assert extract_unit_price(p1) == "58.44 UAH/kg"
     p2 = AtbProduct(productCode=2, title="Сік Sandora 950мл", newPrice="95.00")
     assert extract_unit_price(p2) == "100.00 UAH/L"
+    weighed = AtbProduct(productCode=152371, title="Філе Своя лінія куряче", newPrice="339.89", quantityType="кг")
+    assert extract_unit_price(weighed) == "339.89 UAH/kg"
+
+
+def test_pickup_view_shows_one_shop_id() -> None:
+    rec = {"receivingMethodId": 1, "shopId": 101494, "oldShopId": 1679, "cityId": 433,
+           "shopCity": "Львів", "shopAddress": "вул. Городоцька, 64"}
+    assert atb_mcp._pickup_view(rec) == {
+        "method": "pickup", "shop_id": 1679, "city_id": 433, "city": "Львів", "address": "вул. Городоцька, 64",
+    }
 
 
 def test_keyless_stdio_boot_and_list_tools(tmp_path: Path) -> None:
@@ -89,7 +99,17 @@ def test_live_atb_mcp_tools() -> None:
         assert "<!DOCTYPE html>" in res_html
 
         res_promos = await atb_mcp.get_promos(city_id=433, shop_id=1679)
-        assert "ATB Promotions" in res_promos
+        assert "ATB Promotions" in res_promos and "through " in res_promos
+
+        # Старий Самбір by name; then its 6-digit shopId alone, no city_id.
+        shops = await atb_mcp.find_shops(city="Старий Самбір")
+        assert "`shop_id:1439` `city_id:1553`" in shops
+        sale = await atb_mcp.search_products("чипси", shop_id=200677, promo_only=True, limit=5)
+        assert "(on sale)" in sale and " was " in sale and "Хіт" not in sale
+        p1 = await atb_mcp.browse_categories(category_id=575, shop_id=1439, page=1, limit=10)
+        p2 = await atb_mcp.browse_categories(category_id=575, shop_id=1439, page=2, limit=10)
+        codes = lambda md: {line.rsplit("`", 2)[-2] for line in md.splitlines() if line.startswith("| ") and "`" in line}  # noqa: E731
+        assert codes(p1) and not codes(p1) & codes(p2)
 
         client = atb_mcp._get_client()
         if client._bearer_token:
