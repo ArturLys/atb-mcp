@@ -1,9 +1,9 @@
 [project]
 name = "atb-mcp-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "АТБ для Claude Desktop"
 requires-python = ">=3.10"
-dependencies = ["atb-mcp==0.3.0"]
+dependencies = ["atb-mcp==0.3.1"]
 
 [tool.uv]
 package = false

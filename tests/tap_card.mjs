@@ -16,7 +16,7 @@ class El {
   *buttons() { for (const k of this.kids) if (k instanceof El && !k.hidden) { if (k.tag === "button") yield k; yield* k.buttons(); } }
 }
 const ids = {}, cart = [], told = [], listeners = [];
-globalThis.document = { getElementById: id => (ids[id] ??= new El(id === "go" ? "button" : "div")), createElement: t => new El(t), documentElement: new El("html"), body: new El("body") };
+globalThis.document = { getElementById: id => (ids[id] ??= new El(id === "go" ? "button" : "div")), createElement: t => new El(t), createElementNS: (_, t) => new El(t), head: new El("head"), documentElement: new El("html"), body: new El("body") };
 globalThis.ResizeObserver = class { observe() {} };
 const say = m => listeners.forEach(f => f({ source: parent, data: { jsonrpc: "2.0", ...m } }));
 const parent = { postMessage(m) {

@@ -346,7 +346,7 @@ def test_card_counts_swaps_and_fills_the_cart(shop: FakeShop) -> None:
 
 
 def test_card_is_self_contained() -> None:
-    assert not re.findall(r"""(?:src|href)=["']|@import|url\(""", atb_mcp.CARD_HTML)
+    assert not re.findall(r"""(?:src|href)=["'](?!#)|@import|url\(""", atb_mcp.CARD_HTML)
     assert "innerHTML" not in atb_mcp.CARD_HTML  # titles come from ATB's catalogue, so they are only ever text
 
 

@@ -2,65 +2,85 @@
 
 The page keeps only what the user picked. It takes the tool's arguments from the app, asks check_shopping_list for
 prices itself (some apps strip structuredContent from the result they hand over), recounts locally on every tap and
-writes the cart through manage_cart. Everything it needs is inlined; only product pictures come from ATB.
+writes the cart through manage_cart. Everything it needs is inlined except product pictures (ATB) and the font the app offers.
 """
 
 CARD_URI = "ui://atb-mcp/shopping-list.html"
 CARD_MIME = "text/html;profile=mcp-app"
-CARD_META = {"ui": {"csp": {"resourceDomains": ["https://src.zakaz.atbmarket.com"]}, "prefersBorder": True}}
+CARD_META = {
+    "ui": {
+        # ATB's product pictures, and the host's own font.
+        "csp": {"resourceDomains": ["https://src.zakaz.atbmarket.com", "https://assets.claude.ai"]},
+        "prefersBorder": False,  # the card draws its own
+    }
+}
 
 CARD_HTML = r"""<!DOCTYPE html>
 <html lang="uk">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Список АТБ</title>
 <style>
-:root{color-scheme:light dark;
---bg:var(--color-background-primary,light-dark(#fff,#1f1f1e));--soft:var(--color-background-secondary,light-dark(#f4f4f2,#2b2b29));
---text:var(--color-text-primary,light-dark(#1a1a19,#f3f3f0));--dim:var(--color-text-secondary,light-dark(#62625d,#a9a9a2));
---line:var(--color-border-tertiary,light-dark(#e4e4df,#3a3a37));--edge:var(--color-border-secondary,light-dark(#cfcfc9,#50504b));
---good:var(--color-text-success,light-dark(#23702f,#7fcb8a));--bad:var(--color-text-danger,light-dark(#b3261e,#f2938c))}
+/* Claude's own values as fallbacks; an app that sends its style variables gets its own look. */
+:root{--bg:var(--color-background-primary,light-dark(#fff,#30302e));--soft:var(--color-background-secondary,light-dark(#f5f4ed,#262624));
+--text:var(--color-text-primary,light-dark(#141413,#faf9f5));--dim:var(--color-text-tertiary,light-dark(#73726c,#9c9a92));
+--line:var(--color-border-tertiary,light-dark(#1f1e1d26,#dedcd126));--edge:var(--color-border-secondary,light-dark(#1f1e1d4d,#dedcd14d));
+--good:var(--color-text-success,light-dark(#265b19,#7ab948));--bad:var(--color-text-danger,light-dark(#7f2c28,#ee8884));
+--hair:var(--border-width-regular,.5px);--r:var(--border-radius-md,8px)}
 *{box-sizing:border-box}
-body{margin:0;padding:14px 16px;background:var(--bg);color:var(--text);font:14px/1.4 var(--font-sans,system-ui,sans-serif)}
-header{display:flex;justify-content:space-between;gap:12px;color:var(--dim);font-size:13px;padding-bottom:10px}
-ul{list-style:none;margin:0;padding:0}
-li{display:grid;grid-template-columns:44px minmax(0,1fr) auto 72px;gap:4px 12px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
-.pic{width:44px;height:44px;border-radius:8px;background:#fff;object-fit:contain}
+html,body{margin:0;background:transparent}
+body{color:var(--text);font:14px/1.4 var(--font-sans,system-ui,sans-serif);-webkit-font-smoothing:antialiased}
+#card{display:flex;flex-direction:column;background:var(--bg);border:var(--hair) solid var(--line);border-radius:var(--border-radius-xl,12px);overflow:hidden}
+header,footer{display:flex;align-items:center;gap:8px;padding:12px 16px;flex:none}
+header b{font-weight:600}
+#shop{margin-left:auto;text-align:right}
+#shop,#count,.sub,#note{color:var(--dim);font-size:12px}
+ul{list-style:none;margin:0;padding:0;overflow-y:auto;min-height:0}
+li{display:grid;grid-template-columns:40px minmax(0,1fr) auto 68px;gap:2px 12px;align-items:center;padding:10px 16px;border-top:var(--hair) solid var(--line)}
+.pic{width:40px;height:40px;border-radius:var(--r);background:#fff;object-fit:contain;padding:2px}
 .wait .pic{background:var(--soft)}img.none{visibility:hidden}
 .name{overflow-wrap:anywhere}
-.sub{color:var(--dim);font-size:12.5px}
 .sub s{margin-left:4px}
 .warn{color:var(--bad)}
-.sum{grid-column:4;text-align:right;font-weight:500;font-variant-numeric:tabular-nums}
-.qty{display:flex;align-items:center}
-.qty output{min-width:54px;text-align:center;font-variant-numeric:tabular-nums}
-.offers{grid-column:2/-1;display:flex;flex-wrap:wrap;gap:6px}
+.sum{grid-column:4;text-align:right;font-weight:600}
+.sum,.qty output,#total{font-variant-numeric:tabular-nums}
+button{display:inline-flex;align-items:center;justify-content:center;gap:6px;margin:0;font:inherit;color:inherit;background:none;border:0;border-radius:var(--r);cursor:pointer}
+button:focus-visible{outline:2px solid var(--color-ring-primary,currentColor);outline-offset:-2px}
+svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.qty{display:flex;align-items:center;border:var(--hair) solid var(--edge);border-radius:var(--r)}
+.qty button{width:32px;height:32px;padding:0;color:var(--dim)}
+.qty button:hover{background:var(--soft);color:var(--text)}
+.qty output{min-width:46px;text-align:center}
+.offers{grid-column:2/-1;display:flex;flex-wrap:wrap;gap:6px;padding-top:6px}
 .offers:empty{display:none}
-button{font:inherit;color:inherit;background:none;border:1px solid var(--edge);border-radius:8px;padding:5px 10px;cursor:pointer;text-align:left}
-button:hover{background:var(--soft)}
-button:focus-visible{outline:2px solid var(--text);outline-offset:1px}
-.qty button{width:32px;height:32px;padding:0;text-align:center;font-size:17px;line-height:1}
-.offers button{font-size:12.5px;padding:3px 9px}
-.offers b{font-weight:500;color:var(--good)}
+.offers button{background:var(--soft);padding:6px 10px;font-size:12px;text-align:left}
+.offers button:hover{box-shadow:inset 0 0 0 1px var(--edge)}
+.offers svg{width:14px;height:14px;color:var(--dim)}
+.offers b{font-weight:600;color:var(--good)}
 .off .name,.off .sum{color:var(--dim)}
-.off .pic{opacity:.45}
-footer{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--edge);padding-top:12px}
-#total{font-size:21px;font-weight:500;font-variant-numeric:tabular-nums}
-#note{font-size:13px;color:var(--dim)}
+.off .pic{opacity:.5}
+footer{justify-content:space-between;border-top:var(--hair) solid var(--line)}
+#total{font-size:20px;line-height:1.25;font-weight:600}
 #note.good{color:var(--good)}#note.bad{color:var(--bad)}
-#go{background:var(--text);color:var(--bg);border-color:var(--text);padding:9px 16px;white-space:nowrap}
-#go:hover{opacity:.88}#go[aria-busy=true]{opacity:.55;cursor:progress}
+#go{background:var(--color-background-inverse,light-dark(#141413,#faf9f5));color:var(--color-text-inverse,light-dark(#fff,#141413));min-height:36px;padding:0 14px;font-weight:600;white-space:nowrap}
+#go:hover{opacity:.9}#go[aria-busy=true]{opacity:.55;cursor:progress}
+#wide{width:28px;height:28px;margin:-4px -6px -4px 0;color:var(--dim)}#wide:hover{background:var(--soft);color:var(--text)}
 .wait .name,.wait .sub{background:var(--soft);border-radius:4px;color:transparent}
 .wait .name{width:70%}.wait .sub{width:35%;margin-top:4px}
 [hidden]{display:none!important}
-@media(max-width:470px){li{grid-template-columns:44px minmax(0,1fr) auto}.sum{grid-column:3;grid-row:1}.qty{grid-column:2/-1}.name-box{grid-column:2}}
+@media(max-width:470px){li{grid-template-columns:40px minmax(0,1fr) auto}.sum{grid-column:3;grid-row:1}.qty{grid-column:2/-1;justify-self:start;margin-top:6px}.name-box{grid-column:2}}
+@media(pointer:coarse){.qty button{width:44px;height:44px}.offers button,#go{min-height:44px}#wide{width:44px;height:44px;margin:-12px -14px -12px 0}}
 </style>
 </head>
 <body>
-<header><span>Список АТБ</span><span id="shop"></span></header>
+<svg hidden><symbol id="i-minus" viewBox="0 0 16 16"><path d="M3.5 8h9"/></symbol><symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></symbol><symbol id="i-swap" viewBox="0 0 16 16"><path d="M10.5 2.5 13 5l-2.5 2.5M13 5H3M5.5 8.5 3 11l2.5 2.5M3 11h10"/></symbol><symbol id="i-undo" viewBox="0 0 16 16"><path d="M5.5 3 2.5 6l3 3M2.5 6h7a3.5 3.5 0 0 1 0 7H7"/></symbol><symbol id="i-wide" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9"/></symbol></svg>
+<div id="card">
+<header><b>Список АТБ</b><span id="count"></span><span id="shop"></span><button id="wide" aria-label="Відкрити весь список" hidden><svg aria-hidden="true"><use href="#i-wide"/></svg></button></header>
 <ul id="list"></ul>
 <footer><div><div id="total">Рахую…</div><div id="note" aria-live="polite" aria-atomic="true">&nbsp;</div></div><button id="go" hidden>У кошик</button></footer>
+</div>
 <script>
 "use strict";
 // --- talking to the app: JSON-RPC over postMessage ---
@@ -96,7 +116,13 @@ async function callTool(name, args) {
 const $ = id => document.getElementById(id);
 const r2 = x => Math.round((x + Number.EPSILON) * 100) / 100, r3 = x => Math.round(x * 1000) / 1000;
 const uah = x => x.toFixed(2).replace(".", ","), num = x => String(r3(x)).replace(".", ",");
+const goods = n => n + (n % 10 === 1 && n % 100 !== 11 ? " товар" : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? " товари" : " товарів");
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), use = document.createElementNS(ns, "use");
+  svg.setAttribute("aria-hidden", "true"); use.setAttribute("href", "#i-" + name); svg.append(use);
+  return svg;
+}
 let args = null, budget = null, rows = [], sent = new Map(), step = "add", told = null;
 
 const onShelf = p => p && p.price != null && p.stock > 0;
@@ -126,7 +152,8 @@ function skeleton(n) {
 
 function build(line) {
   const r = {code: line.code, first: line.product, now: line.product, qty: line.quantity, cheaper: line.cheaper, substitutes: line.substitutes, error: line.error, refused: null, li: el("li")};
-  const box = el("div", "name-box"), minus = el("button", "", "−"), plus = el("button", "", "+");
+  const box = el("div", "name-box"), minus = el("button"), plus = el("button");
+  minus.append(icon("minus")); plus.append(icon("plus"));
   r.pic = el("img", "pic"); r.pic.alt = ""; r.pic.onerror = () => { r.pic.removeAttribute("src"); r.pic.classList.add("none"); };
   r.name = el("div", "name"); r.sub = el("div", "sub"); r.sum = el("div", "sum"); r.out = el("output"); r.offers = el("div", "offers");
   r.steps = el("div", "qty"); r.steps.append(minus, r.out, plus); r.minus = minus; r.plus = plus;
@@ -143,8 +170,9 @@ function change(r, what) {
 }
 
 function offer(r, product, label, saving = "") {
-  const b = el("button", "", label);
-  if (saving) b.append(" ", el("b", "", saving));
+  const b = el("button"), text = el("span", "", label);
+  if (saving) text.append(" ", el("b", "", saving));
+  b.append(icon(product === r.first ? "undo" : "swap"), text);
   b.onclick = () => change(r, {now: product});
   return b;
 }
@@ -249,7 +277,7 @@ async function load() {
     problem = res.problem;
     if (res.data) {
       budget = res.data.budget; $("shop").textContent = res.data.shop;
-      rows = res.data.lines.map(build); $("list").replaceChildren(...rows.map(r => r.li));
+      rows = res.data.lines.map(build); $("list").replaceChildren(...rows.map(r => r.li)); $("count").textContent = goods(rows.length);
       $("go").onclick = toCart; draw();
       return;
     }
@@ -260,19 +288,34 @@ async function load() {
 }
 
 // --- start ---
+const host = {}, fonts = document.createElement("style");
 function look(ctx) {
+  Object.assign(host, ctx);
   if (ctx.theme) document.documentElement.style.colorScheme = ctx.theme;
-  for (const [k, v] of Object.entries((ctx.styles || {}).variables || {})) if (v) document.documentElement.style.setProperty(k, v);
+  const {variables, css} = ctx.styles || {};
+  for (const [k, v] of Object.entries(variables || {})) if (v) document.documentElement.style.setProperty(k, v);
+  if (css && css.fonts && fonts.textContent !== css.fonts) { fonts.textContent = css.fonts; document.head.append(fonts); }
+  const {top = 0, right = 0, bottom = 0, left = 0} = host.safeAreaInsets || {};
+  document.body.style.padding = `${top}px ${right}px ${bottom}px ${left}px`;
+  // Apps cut a card off at their own height limit, so past it the goods scroll and the total and the cart button stay.
+  const {height, maxHeight} = host.containerDimensions || {}, room = (height || maxHeight || 0) - top - bottom;
+  $("card").style.maxHeight = room > 200 ? room + "px" : "";
+  resized();
 }
+function resized() {
+  const list = $("list"), inline = host.displayMode !== "fullscreen";
+  $("wide").hidden = !(inline && (host.availableDisplayModes || []).includes("fullscreen") && list.scrollHeight > list.clientHeight + 1);
+  const h = Math.ceil(document.body.getBoundingClientRect().height);
+  if (h !== height) { height = h; notify("ui/notifications/size-changed", {width: window.innerWidth, height: h}); }
+}
+let height = 0;
+$("wide").onclick = () => request("ui/request-display-mode", {mode: "fullscreen"}).then(r => look({displayMode: r.mode})).catch(() => {});
 on["ui/notifications/host-context-changed"] = look;
 on["ui/notifications/tool-input"] = p => { if (!args) { args = p.arguments || {}; load(); } };
 on["ui/notifications/tool-cancelled"] = () => { if (!rows.length) { $("list").replaceChildren(); $("total").textContent = "Скасовано"; } };
-let height = 0;
-new ResizeObserver(() => {
-  const h = Math.ceil(document.body.getBoundingClientRect().height);
-  if (h !== height) { height = h; notify("ui/notifications/size-changed", {width: window.innerWidth, height: h}); }
-}).observe(document.body);
-request("ui/initialize", {protocolVersion: "2026-01-26", appInfo: {name: "atb-shopping-list", version: "1"}, appCapabilities: {availableDisplayModes: ["inline"]}})
+const watch = new ResizeObserver(resized);
+watch.observe(document.body); watch.observe($("list"));
+request("ui/initialize", {protocolVersion: "2026-01-26", appInfo: {name: "atb-shopping-list", version: "1"}, appCapabilities: {availableDisplayModes: ["inline", "fullscreen"]}})
   .then(r => { look(r.hostContext || {}); notify("ui/notifications/initialized"); })
   .catch(e => { $("total").textContent = "Картка не відкрилась"; say(e.message, "bad"); });
 </script>
