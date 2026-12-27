@@ -1,4 +1,4 @@
-"""Unofficial FastMCP server for ATB Market search, store pickup, promos, cart, and receipts."""
+"""Unofficial MCP server for ATB Market: prices and stock, promos, shopping lists, cart, pickup orders, receipts."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import os
 import warnings
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -16,8 +17,21 @@ from pydantic import AliasChoices, BaseModel, Field
 
 warnings.filterwarnings("ignore", message=".*Proactor event loop.*")
 
-from atb_api import AsyncAtbClient, AtbError, AtbProduct  # noqa: E402
+from atb_api import (  # noqa: E402
+    ApiResponseError,
+    AsyncAtbClient,
+    AtbClient,
+    AtbError,
+    AtbProduct,
+    AuthRequiredError,
+    ListLine,
+    ShopRequiredError,
+    cheaper_swaps,
+    list_total,
+)
+from atb_api.login_page import LoginPage, open_in_browser  # noqa: E402
 from atb_api.match import covers_query, norm  # noqa: E402
+from atb_api.session import env_int  # noqa: E402
 from atb_api.render import (  # noqa: E402
     cart_to_markdown,
     categories_to_markdown,
@@ -34,13 +48,22 @@ from atb_api.render import (  # noqa: E402
 
 
 def extract_unit_price(p: AtbProduct) -> str | None:
-    """UAH/kg or UAH/L: weighed goods are priced per kg, packs by the size in the title."""
+    """грн/кг, грн/л or грн/шт: weighed goods are priced per kg, packs by the size in the title."""
     return fmt_unit_price(p)
+
+
+def _error(exc: Exception) -> str:
+    """What went wrong and which tool fixes it."""
+    if isinstance(exc, AuthRequiredError) or (isinstance(exc, ApiResponseError) and exc.status_code == 401):
+        return "Помилка АТБ: потрібен вхід в акаунт. Виклич account_login(action='login'), користувач увійде на сторінці у своєму браузері."
+    if isinstance(exc, ShopRequiredError):
+        return "Помилка АТБ: не обрано магазин. Знайди його через find_shops(city=...) і запам'ятай через set_pickup_shop(shop_id=...)."
+    return f"Помилка АТБ: {exc}"
 
 
 def _closest_note(products: list[AtbProduct], query: str) -> str | None:
     if products and not any(covers_query(p, query) for p in products):
-        return f"_Nothing here matches every word of '{query}'; these are the closest matches._"
+        return f"_Точного збігу з «{query}» немає, це найближче._"
     return None
 
 
@@ -79,31 +102,32 @@ def _format_products_ai(
 
     lines = [f"## {header}" + (f" ({store_label})" if store_label else "")]
     if not products:
-        lines.append("_No matching items found._")
+        lines.append("_Нічого не знайдено._")
         return "\n".join(lines)
 
-    lines.append("| Title | Price | Unit Price | Discount | Stock | Code |")
+    lines.append("| Назва | Ціна | За кг / л / шт | Знижка | Залишок | Код |")
     lines.append("|---|---:|---:|---|---|---|")
     for p in products:
         cur = p.current_price
-        price = f"{'≈' if p.fromSearchIndex else ''}{cur:.2f} UAH" if cur is not None else "—"
+        price = f"{'≈' if p.fromSearchIndex else ''}{cur:.2f} грн" if cur is not None else "—"
         promo_parts = []
         if p.cardPrice and str(p.cardPrice) not in ("0", "0.0", "None", ""):
-            promo_parts.append(f"ATB Card: {p.cardPrice}")
+            promo_parts.append(f"з карткою АТБ {p.cardPrice}")
         if p.was_price:
-            promo_parts.append(f"{p.discountText or ''} was {p.was_price:.2f}".strip())
+            promo_parts.append(f"{p.discountText or ''} було {p.was_price:.2f}".strip())
         promo = " ".join(promo_parts) or "—"
         safe_title = (p.title or "").strip().replace("|", "/")
         lines.append(
             f"| {safe_title} | {price} | {extract_unit_price(p) or '—'} | {promo} | {fmt_stock(p) or '—'} | `{p.resolved_code}` |"
         )
     if any(p.fromSearchIndex for p in products):
-        lines.append("\n≈ = search-index price, not the shop's own (see the Stock column).")
+        lines.append("\n≈ приблизна ціна з пошуку, цей магазин своєї не дав (причина в колонці «Залишок»).")
     return "\n".join(lines)
 
 
 class _State:
     client: AsyncAtbClient | None = None
+    login: LoginPage | None = None
 
 
 _state = _State()
@@ -111,11 +135,9 @@ _state = _State()
 
 def _get_client() -> AsyncAtbClient:
     if _state.client is None:
-        cid = os.environ.get("ATB_CITY_ID")
-        sid = os.environ.get("ATB_SHOP_ID")
         _state.client = AsyncAtbClient(
-            city_id=int(cid) if cid else None,
-            shop_id=int(sid) if sid else None,
+            city_id=env_int("ATB_CITY_ID"),
+            shop_id=env_int("ATB_SHOP_ID"),
             token=os.environ.get("ATB_TOKEN"),
         )
     return _state.client
@@ -126,6 +148,9 @@ async def _lifespan(_: FastMCP):
     try:
         yield
     finally:
+        if _state.login is not None:
+            _state.login.close()
+            _state.login = None
         if _state.client is not None:
             await _state.client.aclose()
             _state.client = None
@@ -134,11 +159,13 @@ async def _lifespan(_: FastMCP):
 mcp = FastMCP(
     "atb-mcp",
     instructions=(
-        "Unofficial MCP for ATB Market (Ukraine) inventory search, category browsing, promos, "
-        "store pickup, cart management, checkout slots, order tracking, and in-store cash checkout "
-        "('Оплата в магазині'). A shop is named by one shop_id everywhere (find_shops gives it; the city "
-        "follows from it). Always preview totals, shop, slot, and missing profile fields and get "
-        "explicit user confirmation before calling submit_pickup_order(confirm_purchase=True) or cancel_order(confirm_cancel=True)."
+        "Unofficial tools for ATB Market (АТБ), Ukraine's largest grocery chain. Prices and stock belong to one shop: "
+        "if none is pinned, ask which city and street, then find_shops and set_pickup_shop. "
+        "A shopping list goes search_multi -> check_shopping_list (real total, sold-out lines, budget) -> manage_cart. "
+        "Compare by the unit price column (грн/кг, грн/л, грн/шт), not by pack price. Cart, favourites and orders need "
+        "account_login; never ask for the phone number or SMS code in chat. Change the cart only when the user asked to. "
+        "Before submit_pickup_order(confirm_purchase=True) or cancel_order(confirm_cancel=True) show the user the shop, "
+        "items, total and slot, and get an explicit yes. Answer in the user's language."
     ),
     lifespan=_lifespan,
 )
@@ -169,6 +196,10 @@ Day = Annotated[
 _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 
 
+_PARALLEL = 8
+_TOKEN_FIELDS = {"access_token", "refresh_token", "id_token", "expires_at", "phone"}
+
+
 class CartLine(BaseModel):
     """One cart line for manage_cart."""
 
@@ -188,7 +219,7 @@ def _cart_lines(items: list[Any]) -> list[CartLine]:
     return [x if isinstance(x, CartLine) else CartLine.model_validate(x) for x in items]
 
 
-@mcp.tool(title="Search ATB products", annotations=_READ)
+@mcp.tool(title="Пошук товарів АТБ", annotations=_READ)
 async def search_products(
     query: Annotated[str, Field(description="Product search text in Ukrainian or English, e.g. 'філе куряче' or 'rice'.")],
     shop_id: ShopId = None,
@@ -197,7 +228,7 @@ async def search_products(
     promo_only: PromoOnly = False,
     format: Format = "md",
 ) -> str:
-    """Search one ATB store for a single product query; returns the shop's price, UAH/kg or UAH/L unit price, real discount (was-price), stock and product code.
+    """Search one ATB store for a single product query; returns the shop's price, грн/кг, грн/л or грн/шт unit price, real discount (was-price), stock and product code.
 
     Use for one item. For a shopping list of several items use search_multi (one call, concurrent);
     for full details on a known code use get_product. Read-only, works without login.
@@ -209,17 +240,17 @@ async def search_products(
         pages = max(1, -(-total // limit))
         out = _format_products_ai(
             items,
-            header=f"ATB Search: {query}{' (on sale)' if promo_only else ''} ({total} found, page {page}/{pages})",
-            store_label=f"shop:{sid}",
+            header=f"АТБ: {query}{', лише зі знижкою' if promo_only else ''} (знайдено {total}, сторінка {page}/{pages})",
+            store_label=f"shop_id {sid}",
             output_format=format,
         )
         note = _closest_note(items, query) if format == "md" else None
         return f"{out}\n\n{note}" if note else out
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="Search a shopping list at ATB", annotations=_READ)
+@mcp.tool(title="Пошук за списком", annotations=_READ)
 async def search_multi(
     queries: Annotated[
         list[str],
@@ -240,18 +271,19 @@ async def search_multi(
         _, sid = await client.resolve_target(None, shop_id)
         batch = queries[:20]
         results = await asyncio.gather(
-            *(client.search_products(q, shop_id=sid, limit=limit_per_query, promo_only=promo_only) for q in batch),
+            # Twice as many as shown, so sold-out hits make room for ones on the shelf.
+            *(client.search_products(q, shop_id=sid, limit=limit_per_query * 2, promo_only=promo_only) for q in batch),
             return_exceptions=True,
         )
-        sections = [f"## ATB Batch Search{' (on sale)' if promo_only else ''} (shop:{sid})"]
+        sections = [f"## АТБ: пошук за списком{', лише зі знижкою' if promo_only else ''} (shop_id {sid})"]
         for q, res in zip(batch, results):
             sections.append(f"\n### {q}")
             if isinstance(res, Exception):
-                sections.append(f"_Error: {res}_")
+                sections.append(f"_{_error(res)}_")
                 continue
-            total, items = res
+            items = res[1][:limit_per_query]
             if not items:
-                sections.append("_No matches found._")
+                sections.append("_Нічого не знайдено._")
                 continue
             note = _closest_note(items, q)
             if note:
@@ -259,10 +291,10 @@ async def search_multi(
             sections.extend(product_line(p) for p in items)
         return "\n".join(sections)
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="Browse ATB categories", annotations=_READ)
+@mcp.tool(title="Категорії АТБ", annotations=_READ)
 async def browse_categories(
     category_id: Annotated[
         int | None,
@@ -298,15 +330,15 @@ async def browse_categories(
         pages = max(1, -(-len(items) // limit))
         return _format_products_ai(
             client.paginate(items, page, limit),
-            header=f"ATB Category {category_id}{' (on sale)' if promo_only else ''} (page {page}/{pages}, {len(items)} items)",
-            store_label=f"shop:{sid}",
+            header=f"АТБ, категорія {category_id}{', лише зі знижкою' if promo_only else ''} (товарів {len(items)}, сторінка {page}/{pages})",
+            store_label=f"shop_id {sid}",
             output_format=format,
         )
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="Get ATB product details", annotations=_READ)
+@mcp.tool(title="Картка товару", annotations=_READ)
 async def get_product(
     product_code: Annotated[str, Field(description="ATB product code from a search or category result (the `Code` column), e.g. '158012'.")],
     city_id: CityId = None,
@@ -315,7 +347,7 @@ async def get_product(
 ) -> str:
     """Get full details for one ATB product you already have a code for.
 
-    Returns the shop's price, was-price when discounted, ATB Card price, unit price (UAH/kg or UAH/L),
+    Returns the shop's price, was-price when discounted, ATB Card price, unit price (грн/кг, грн/л or грн/шт),
     exact stock at the shop and sale step (pieces or kg). Stock and price are per shop, so pass the shop
     you will order from. Use search_products first if you only have a name. Read-only.
     """
@@ -329,23 +361,26 @@ async def get_product(
         if format == "html":
             return product_to_html(p)
         cur = p.current_price
-        price = f"{cur:.2f} UAH" if cur else "—"
+        price = f"{cur:.2f} грн" if cur else "—"
+        if p.is_weighed:
+            price += " за кг"
         if p.was_price:
-            price += f" (was {p.was_price:.2f}, {p.discountText or 'discounted'})"
+            price += f" (було {p.was_price:.2f}{', ' + p.discountText if p.discountText else ''})"
         if p.cardPrice and str(p.cardPrice) not in ("0", "0.0"):
-            price += f", ATB Card: {p.cardPrice}"
+            price += f", з карткою АТБ {p.cardPrice}"
         return "\n".join([
             f"## {p.title.strip()}",
-            f"- **Price**: {price}" + (" per kg" if p.is_weighed else ""),
-            f"- **Unit price**: {extract_unit_price(p) or '—'}",
-            f"- **Stock**: {p.stockStatus or '—'} (qty: {p.inStockQuantity})",
-            f"- **Code**: `{p.resolved_code}` | **Step**: {p.step} {p.quantityType or ''}",
+            f"- **Ціна**: {price}",
+            f"- **За кг / л / шт**: {extract_unit_price(p) or '—'}",
+            f"- **Залишок**: {fmt_stock(p) or '—'}",
+            f"- **Бренд**: {p.brand_name or '—'}",
+            f"- **Код**: `{p.resolved_code}`, крок продажу {p.step:g} {p.quantityType or 'шт'}",
         ])
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="List ATB promo campaigns", annotations=_READ)
+@mcp.tool(title="Акції АТБ", annotations=_READ)
 async def get_promos(
     promo_id: Annotated[int | None, Field(description="Omit to list every campaign; pass a campaign id from that list to get all its items.")] = None,
     items_per_promo: Annotated[int, Field(ge=0, le=20, description="Items shown under each campaign in the list (ignored with promo_id).")] = 5,
@@ -367,8 +402,8 @@ async def get_promos(
             pr = await client.get_promotion(promo_id, city_id=cid, shop_id=sid, limit=limit)
             if format == "json":
                 return json.dumps(pr.model_dump(mode="json"), ensure_ascii=False, indent=2)
-            head = f"{pr.label} (through {pr.last_day}, {pr.totalProducts} items)" if pr.last_day else pr.label
-            table = _format_products_ai(pr.products, header=head, store_label=f"shop:{sid}")
+            head = f"{pr.label} (до {pr.last_day} включно, товарів {pr.totalProducts})" if pr.last_day else pr.label
+            table = _format_products_ai(pr.products, header=head, store_label=f"shop_id {sid}")
             return f"{table}\n\n{pr.description_text}" if pr.description_text else table
         promos = await client.get_promotions(city_id=cid, shop_id=sid)
         details = await asyncio.gather(
@@ -382,10 +417,10 @@ async def get_promos(
             return json.dumps([pr.model_dump(mode="json", exclude={"description"}) for pr in promos], ensure_ascii=False, indent=2)
         return promos_to_markdown(promos)
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="Find ATB shops", annotations=_READ)
+@mcp.tool(title="Магазини АТБ", annotations=_READ)
 async def find_shops(
     city: Annotated[str | None, Field(description="City name, e.g. 'Старий Самбір'; typos are tolerated. Works in both modes.")] = None,
     street: Annotated[str | None, Field(description="Street fragment to filter by, e.g. 'Городоцька'.")] = None,
@@ -417,11 +452,11 @@ async def find_shops(
             return shops_to_html(shops)
         return shops_to_markdown(shops)
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
 @mcp.tool(
-    title="Set ATB pickup shop",
+    title="Обрати магазин",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
 )
 async def set_pickup_shop(
@@ -443,13 +478,215 @@ async def set_pickup_shop(
         if client._bearer_token:
             res = await client.set_self_pickup(city_id=cid, shop_id=sid)
             return json.dumps(_pickup_view({"receivingMethodId": 1, "cityId": cid, "oldShopId": sid, **(res if isinstance(res, dict) else {})}), ensure_ascii=False)
-        return f"Saved local target city_id={cid}, shop_id={sid} (guest mode; run 'atb login' to sync server pickup)."
+        return f"Магазин shop_id={sid} (city_id={cid}) запам'ятовано на цьому комп'ютері. Після account_login його можна обрати і в акаунті."
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
+
+
+@mcp.tool(title="Чим замінити товар", annotations=_READ)
+async def find_substitutes(
+    product_code: Annotated[str, Field(description="ATB product code to replace (the `Код` column of any result).")],
+    limit: Annotated[int, Field(ge=1, le=20, description="How many stand-ins to return.")] = 5,
+    shop_id: ShopId = None,
+) -> str:
+    """Find what can replace one ATB product: items on the shelf in the same aisle, closest first.
+
+    Closeness is the words of the title, fat percentage and pack size; ties go to the lower unit price. Use when an
+    item is sold out or the user wants another brand. For a whole list use check_shopping_list, which does this for
+    every missing line. The last results can be only loosely similar, so read the titles. Read-only, no login.
+    """
+    try:
+        client = _get_client()
+        _, sid = await client.resolve_target(None, shop_id)
+        product = await client.get_product(product_code.strip(), shop_id=sid)
+        items = await client.get_substitutes(product, shop_id=sid, limit=limit)
+        head = f"## Заміни для «{product.title.strip()}» (shop_id {sid})\nЗараз: {product_line(product)[2:]}\n"
+        return head + ("\n".join(product_line(p) for p in items) or "_Схожого в наявності немає._")
+    except (AtbError, ValueError) as exc:
+        return _error(exc)
+
+
+async def _price_lines(client: AsyncAtbClient, wanted: list[CartLine], sid: int) -> list[ListLine]:
+    """Shop cards for the wanted codes; the same code listed twice becomes one line."""
+    merged: dict[str, float] = {}
+    for w in wanted:
+        merged[w.productCode.strip()] = merged.get(w.productCode.strip(), 0) + w.quantity
+    gate = asyncio.Semaphore(_PARALLEL)
+
+    async def one(code: str, quantity: float) -> ListLine:
+        async with gate:
+            try:
+                return ListLine(code, quantity, product=await client.get_product(code, shop_id=sid))
+            except (AtbError, ValueError) as exc:
+                return ListLine(code, quantity, error=str(exc))
+
+    return list(await asyncio.gather(*(one(c, q) for c, q in merged.items() if q > 0)))
+
+
+async def _aisles(client: AsyncAtbClient, lines: list[ListLine], sid: int) -> dict[str, list[AtbProduct]]:
+    ids = {str(line.product.categoryId) for line in lines if line.product and line.product.categoryId is not None}
+    found = await asyncio.gather(*(client.get_category_products(int(c), shop_id=sid) for c in ids), return_exceptions=True)
+    return {c: rows for c, rows in zip(ids, found) if isinstance(rows, list)}
+
+
+def _unit(p: AtbProduct) -> str:
+    return "кг" if p.is_weighed else "шт"
+
+
+def _list_row(line: ListLine) -> str:
+    p = line.product
+    if p is None:
+        return f"| код {line.code} | {line.quantity:g} | — | — | не знайдено: {line.error} | `{line.code}` |"
+    state = "немає" if not line.available else f"є лише {line.stock:g} {_unit(p)}" if line.short else "є"
+    if line.available and p.step and line.quantity < float(p.step):
+        state += f", мінімум {p.step:g} {_unit(p)}"
+    price = f"{p.current_price:.2f}" if p.current_price is not None else "—"
+    if p.was_price:
+        price += f" (було {p.was_price:.2f})"
+    title = p.title.strip().replace("|", "/")
+    return f"| {title} | {line.quantity:g} {_unit(p)} | {price} | {line.total:.2f} | {state} | `{line.code}` |"
+
+
+@mcp.tool(title="Порахувати список", annotations=_READ)
+async def check_shopping_list(
+    items: Annotated[
+        list[CartLine],
+        Field(min_length=1, max_length=60, description="Product codes with quantities (pieces, or kg for weighed goods), picked from search results."),
+    ],
+    budget: Annotated[float | None, Field(gt=0, description="Spending limit in UAH. When the list costs more, cheaper swaps of the same kind are proposed.")] = None,
+    shop_id: ShopId = None,
+) -> str:
+    """Price a whole shopping list at one shop before touching the cart: line totals, exact stock, grand total.
+
+    Sold-out and short lines come with stand-ins from the same aisle. With budget, says whether the list fits and,
+    if not, the fewest swaps to a cheaper product of the same kind, fat percentage and pack size. Sold-out lines are
+    not in the total, and this ignores what is already in the cart. Read-only, no login. Next step: manage_cart.
+    """
+    try:
+        client = _get_client()
+        _, sid = await client.resolve_target(None, shop_id)
+        lines = await _price_lines(client, _cart_lines(items), sid)
+        missing = [x for x in lines if x.product is not None and (not x.available or x.short)]
+        total = list_total(lines)
+        over = round(total - budget, 2) if budget else 0.0
+        out = [
+            f"## Список АТБ (shop_id {sid})",
+            "| Назва | Кількість | Ціна | Сума | Наявність | Код |",
+            "|---|---:|---:|---:|---|---|",
+            *(_list_row(x) for x in lines),
+            f"\n**Разом: {total:.2f} грн**",
+        ]
+        if saved := round(sum(x.saved for x in lines), 2):
+            out[-1] += f" (на знижках {saved:.2f} грн)"
+        gone = [x for x in lines if not x.available]
+        if gone:
+            out.append(f"Не враховано позицій, яких немає: {len(gone)}.")
+        if any(x.short for x in lines):
+            out.append("Де на полиці менше, ніж треба, сума все одно за всю кількість. Кошик стільки не прийме.")
+        if missing:
+            out.append("\n### Чим замінити")
+            stand_ins = await asyncio.gather(
+                *(client.get_substitutes(x.product, shop_id=sid, limit=3) for x in missing), return_exceptions=True
+            )
+            for line, subs in zip(missing, stand_ins):
+                out.append(f"{line.product.title.strip()}:")
+                found = subs if isinstance(subs, list) else []
+                out.extend("  " + product_line(p) for p in found)
+                if not found:
+                    out.append("  _схожого в наявності немає_")
+        if budget and over <= 0:
+            out.append(f"\nУ бюджет {budget:g} грн вкладається, лишається {budget - total:.2f} грн.")
+        elif budget:
+            swaps = cheaper_swaps(lines, await _aisles(client, lines, sid), over)
+            left = round(over - sum(s.saving for s in swaps), 2)
+            out.append(f"\n### Понад бюджет {budget:g} грн на {over:.2f} грн")
+            out.extend(f"- {s.line.product.title.strip()} → {product_line(s.product)[2:]}, дешевше на {s.saving:.2f} грн" for s in swaps)
+            if left > 0:
+                out.append(f"{'Навіть із цими замінами' if swaps else 'Дешевших товарів того самого виду немає,'} бракує {left:.2f} грн. Доведеться щось прибрати або взяти менше.")
+            else:
+                out.append(f"Із цими замінами вийде {total - sum(s.saving for s in swaps):.2f} грн.")
+        return "\n".join(out)
+    except (AtbError, ValueError) as exc:
+        return _error(exc)
 
 
 @mcp.tool(
-    title="Manage the ATB cart",
+    title="Обране",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+)
+async def manage_favorites(
+    action: Annotated[Literal["get", "add", "remove"], Field(description="'get' lists favourites; 'add' and 'remove' change them for product_codes.")] = "get",
+    product_codes: Annotated[list[str] | None, Field(description="ATB product codes to add or remove. Ignored for 'get'.")] = None,
+    shop_id: ShopId = None,
+) -> str:
+    """Read or change the account's favourites, the same 'Обране' list the ATB phone app shows.
+
+    Good for things the user buys every week: 'get' returns them with today's price, discount and stock at the shop,
+    ready for check_shopping_list or manage_cart. ATB keeps no quantities there. Needs account_login; never touches the cart.
+    """
+    try:
+        client = _get_client()
+        failed = []
+        if action != "get":
+            if not product_codes:
+                return "Помилка АТБ: передай product_codes, коди товарів."
+            for code in product_codes:
+                try:
+                    await client.set_favorite(code.strip(), action == "add")
+                except AuthRequiredError:
+                    raise
+                except (AtbError, ValueError) as exc:
+                    failed.append(f"- код {code}: {exc}")
+        items = await client.get_favorites(shop_id=shop_id)
+        _, sid = await client.resolve_target(None, shop_id)
+        out = _format_products_ai(items, header="Обране в АТБ", store_label=f"shop_id {sid}") if items else "## Обране в АТБ\n_Поки порожньо._"
+        return out + ("\n\nНе вийшло:\n" + "\n".join(failed) if failed else "")
+    except (AtbError, ValueError) as exc:
+        return _error(exc)
+
+
+@mcp.tool(
+    title="Вхід в акаунт АТБ",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+)
+async def account_login(
+    action: Annotated[
+        Literal["status", "login", "logout"],
+        Field(description="'status' says whether an account is signed in, 'login' opens the sign-in page, 'logout' forgets the account on this computer."),
+    ] = "status",
+) -> str:
+    """Sign in to the user's ATB account, needed for the cart, favourites, pickup slots, orders and receipts.
+
+    'login' opens a page on the user's own computer where they type their phone number and the SMS code. Those never
+    pass through this chat: do not ask for them. Tell the user to finish there and say when done, then check 'status'.
+    Search, prices, promos and shops work without signing in.
+    """
+    client = _get_client()
+    if action == "logout":
+        client.session_store.clear_tokens()
+        client.session = client.session_store.load()
+        return "Вихід виконано: дані входу стерто з цього комп'ютера. Обраний магазин лишився."
+    if action == "status" or client.session.is_authenticated:
+        if client.session.is_authenticated:
+            return "Вхід в АТБ виконано."
+        waiting = _state.login is not None and _state.login.is_open
+        return f"Ще не ввійшли. Сторінка входу чекає: {_state.login.url}" if waiting and _state.login else "Вхід в АТБ не виконано."
+    if _state.login is None or not _state.login.is_open:
+        # The page has its own blocking client; both share the session file.
+        page_client = AtbClient(session_store=client.session_store)
+
+        def signed_in() -> None:
+            client.session = client.session.model_copy(update=page_client.session.model_dump(include=_TOKEN_FIELDS))
+
+        _state.login = LoginPage(page_client, signed_in)
+        _state.login.start()
+    opened = open_in_browser(_state.login.url)
+    lead = "Сторінку входу відкрито в браузері" if opened else "Відкрий сторінку входу на цьому комп'ютері"
+    return f"{lead}: {_state.login.url}\nТам треба ввести номер телефону й код з SMS. Сторінка діє 10 хвилин."
+
+
+@mcp.tool(
+    title="Кошик АТБ",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
 )
 async def manage_cart(
@@ -462,31 +699,67 @@ async def manage_cart(
         Field(description="Lines to write when action is 'set'. Quantities are absolute, not added; quantity 0 removes the line."),
     ] = None,
     clear: Annotated[bool, Field(description="True empties the whole cart first (before writing items). Cannot be undone.")] = False,
+    max_total: Annotated[
+        float | None,
+        Field(gt=0, description="Spending limit in UAH for the whole cart. If the result would cost more, nothing is changed."),
+    ] = None,
     city_id: CityId = None,
     shop_id: ShopId = None,
     format: Annotated[Literal["md", "json"], Field(description="'md' for a readable cart, 'json' for raw lines and totals.")] = "md",
 ) -> str:
     """Read or change the logged-in user's live ATB cart (the same cart the phone app shows). Never places an order.
 
-    Returns the cart after changes: lines, quantities, prices, total. Needs login. clear=True and
-    quantity 0 delete lines. After the cart is right, preview_checkout_and_slots shows pickup slots and
-    submit_pickup_order places the order.
+    Returns the cart after changes: lines, prices, total, total with the ATB card, and every line ATB refused (sold out,
+    not enough stock) with the reason; the other lines still go in. Needs login. clear=True and quantity 0 delete
+    lines. Next: preview_checkout_and_slots shows pickup slots, submit_pickup_order places the order.
     """
     try:
         client = _get_client()
+        lines = _cart_lines(items or []) if action != "get" else []
+        if max_total is not None and lines:
+            refusal = await _over_limit(client, lines, clear, max_total, city_id, shop_id)
+            if refusal:
+                return refusal
         if clear:
             await client.clear_cart(city_id=city_id, shop_id=shop_id)
-        if action != "get" and items:
-            for item in _cart_lines(items):
+        failed = []
+        for item in lines:
+            try:
                 await client.modify_cart(
                     item.productCode, item.quantity, comment=item.comment, city_id=city_id, shop_id=shop_id
                 )
+            except ApiResponseError as exc:
+                if exc.status_code not in (400, 404, 422):  # these are about the line; anything else is about the account or ATB
+                    raise
+                failed.append({"code": item.productCode, "quantity": item.quantity, "reason": str(exc).split(": ", 1)[-1]})
         cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
         if format == "json":
-            return json.dumps(cart.model_dump(mode="json"), ensure_ascii=False, indent=2)
-        return cart_to_markdown(cart)
+            return json.dumps({**cart.model_dump(mode="json"), "not_added": failed}, ensure_ascii=False, indent=2)
+        out = cart_to_markdown(cart)
+        if failed:
+            out += "\n\nАТБ не прийняв:\n" + "\n".join(f"- код {f['code']}, кількість {f['quantity']:g}: {f['reason']}" for f in failed)
+        return out
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
+
+
+async def _over_limit(
+    client: AsyncAtbClient, lines: list[CartLine], clear: bool, max_total: float, city_id: int | None, shop_id: int | None
+) -> str | None:
+    """Reason to leave the cart alone, or None when it would stay within max_total."""
+    _, sid = await client.resolve_target(city_id, shop_id)
+    kept = [] if clear else (await client.get_cart(city_id=city_id, shop_id=shop_id)).items
+    changed = {x.productCode.strip() for x in lines}
+    already = sum(float(i.newPrice or i.price or 0) * float(i.quantity) for i in kept if str(i.productCode) not in changed)
+    last = {x.productCode.strip(): x for x in lines}  # the cart keeps the last quantity written for a code
+    priced = await _price_lines(client, list(last.values()), sid)
+    total = round(already + list_total(priced), 2)
+    if total <= max_total:
+        return None
+    return (
+        f"Кошик не змінено: вийшло б {total:.2f} грн, а ліміт {max_total:g} грн (понад на {total - max_total:.2f}). "
+        "check_shopping_list з budget підкаже дешевші заміни."
+    )
 
 
 def _atb_profile_identity(prof: Any, user_name: str, user_email: str) -> tuple[str, str, list[str]]:
@@ -506,7 +779,7 @@ def _atb_profile_identity(prof: Any, user_name: str, user_email: str) -> tuple[s
     return resolved_name, resolved_email, missing
 
 
-@mcp.tool(title="Preview ATB checkout and pickup slots", annotations=_READ)
+@mcp.tool(title="Години самовивозу", annotations=_READ)
 async def preview_checkout_and_slots(
     day: Day = "today",
     city_id: CityId = None,
@@ -532,7 +805,7 @@ async def preview_checkout_and_slots(
             return json.dumps(
                 {
                     "status": "cart_empty",
-                    "note": "Add at least one item via manage_cart first; ATB /checkout/data and time slots require a non-empty cart.",
+                    "note": "АТБ показує години самовивозу лише для непорожнього кошика. Спершу додай щось через manage_cart.",
                     "receiving": _pickup_view(rec),
                     "missing_profile_fields": prof_missing,
                 },
@@ -566,11 +839,11 @@ async def preview_checkout_and_slots(
             indent=2,
         )
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
 @mcp.tool(
-    title="Place an ATB pickup order",
+    title="Замовити самовивіз",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
 )
 async def submit_pickup_order(
@@ -606,14 +879,14 @@ async def submit_pickup_order(
         client = _get_client()
         cart = await client.get_cart(city_id=city_id, shop_id=shop_id)
         if not cart.items:
-            return "ATB error: Cart is empty. Add items with manage_cart before staging checkout."
+            return "Помилка АТБ: кошик порожній. Спершу додай товари через manage_cart."
 
         rec = await client.get_receiving_method()
         rec_id = int(rec.get("receivingMethodId", 1)) if isinstance(rec, dict) else 1
         if rec_id != 1:
             return (
-                f"ATB error: Account receivingMethodId={rec_id} is not pickup (1). "
-                "Call set_pickup_shop first."
+                "Помилка АТБ: в акаунті обрано доставку, а не самовивіз. "
+                "Спершу виклич set_pickup_shop."
             )
 
         cd = await client.get_checkout_data(city_id=city_id, shop_id=shop_id)
@@ -691,10 +964,10 @@ async def submit_pickup_order(
             indent=2,
         )
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="Get ATB orders and receipts", annotations=_READ)
+@mcp.tool(title="Замовлення і чеки", annotations=_READ)
 async def get_orders_and_receipts(
     include_receipts: Annotated[bool, Field(description="Also fetch digital till receipts (needs a loyalty card linked; otherwise a note explains why none came back).")] = True,
     limit: Annotated[int, Field(ge=1, le=100, description="Maximum receipts to fetch (newest first). Orders are not limited.")] = 10,
@@ -746,10 +1019,10 @@ async def get_orders_and_receipts(
                 out["receipts_note"] = str(exc)
         return json.dumps(out, ensure_ascii=False, indent=2)
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
-@mcp.tool(title="Get ATB account profile and receiving info", annotations=_READ)
+@mcp.tool(title="Профіль АТБ", annotations=_READ)
 async def get_account_profile() -> str:
     """Read the logged-in ATB Market profile, active pickup shop/method, and order status legend.
 
@@ -784,11 +1057,11 @@ async def get_account_profile() -> str:
             indent=2,
         )
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
 @mcp.tool(
-    title="Cancel an ATB order",
+    title="Скасувати замовлення",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True),
 )
 async def cancel_order(
@@ -828,7 +1101,7 @@ async def cancel_order(
         res = await client.cancel_order(order_id, reason=reason, text=text, confirm_cancel=True)
         return json.dumps({"status": "canceled", "order_id": order_id, "response": res}, ensure_ascii=False, indent=2)
     except (AtbError, ValueError) as exc:
-        return f"ATB error: {exc}"
+        return _error(exc)
 
 
 @mcp.resource(
@@ -861,38 +1134,47 @@ def atb_pickup_rules_resource() -> str:
 
 @mcp.prompt(
     name="shop_atb_list",
-    title="Optimize ATB Shopping List",
-    description="Search a multi-item grocery list at ATB Market, compare unit prices (UAH/kg or UAH/L), and check promos.",
+    title="Зібрати список в АТБ",
+    description="Знайти товари зі списку, порівняти за ціною за кілограм чи літр і порахувати суму.",
 )
 def shop_atb_list_prompt(
-    items_query: Annotated[str, Field(description="Comma-separated grocery items to price and compare, e.g. 'молоко, яйця, тунець, гречка'.")],
+    items_query: Annotated[str, Field(description="Що купити, через кому: 'молоко, яйця, тунець, гречка'.")],
+    budget: Annotated[str, Field(description="Ліміт у гривнях, якщо він є.")] = "",
 ) -> str:
-    """Prompt template guiding batch search, unit-price ranking, and cart staging at ATB."""
+    """Prompt template: batch search, unit-price choice, real total, then ask before the cart."""
+    limit = f" Ліміт {budget} грн, передай його в budget." if budget.strip() else ""
     return (
-        f"Compare prices at the pinned ATB Market store for these items: {items_query}.\n"
-        "1. Call search_multi in one batch call.\n"
-        "2. Check ATB Card prices, unit prices (UAH/kg or UAH/L), and stock.\n"
-        "3. Call get_product for top candidates that show low/unclear stock.\n"
-        "4. Summarize best picks and ask before adding to manage_cart or staging submit_pickup_order(confirm_purchase=False)."
+        f"Збери в моєму АТБ такий список: {items_query}.\n"
+        "1. Знайди все одним викликом search_multi.\n"
+        "2. Вибирай за ціною за кг, л або шт серед того, що є в наявності.\n"
+        f"3. Порахуй вибране через check_shopping_list.{limit}\n"
+        "4. Покажи список із сумою і спитай, чи класти в кошик. Без моєї згоди manage_cart не змінюй."
     )
 
 
 @mcp.prompt(
     name="prepare_atb_pickup",
-    title="Prepare ATB Cash Pickup",
-    description="Inspect ATB cart, pickup time slots, and profile readiness before confirming cash-in-store checkout.",
+    title="Підготувати самовивіз з АТБ",
+    description="Перевірити кошик, вільні години й профіль перед замовленням з оплатою в магазині.",
 )
 def prepare_atb_pickup_prompt(
-    day: Annotated[str, Field(description="Target pickup day: 'today' or 'tomorrow'.")] = "today",
+    day: Annotated[str, Field(description="'today' або 'tomorrow'.")] = "today",
 ) -> str:
-    """Prompt template for safe two-step ATB Market cash pickup staging."""
+    """Prompt template for the two-step pickup order: staged review first, real order only after a yes."""
     return (
-        f"Prepare an ATB Market pickup order for {day} with cash payment in store ('Оплата в магазині').\n"
-        "1. Call manage_cart(action='get') and get_account_profile().\n"
-        f"2. Call submit_pickup_order(day='{day}', if_no_product=1, paymethod='cash', confirm_purchase=False).\n"
-        "3. Present exact items, total UAH, available 1-hour slots, replacement rule, and any missing user_name/user_email.\n"
-        "4. Never pass confirm_purchase=True until the user explicitly confirms."
+        f"Підготуй самовивіз з АТБ на {'завтра' if day == 'tomorrow' else 'сьогодні'}, оплата в магазині.\n"
+        "1. Виклич manage_cart(action='get') і get_account_profile().\n"
+        f"2. Виклич submit_pickup_order(day='{day}', if_no_product=1, paymethod='cash', confirm_purchase=False).\n"
+        "3. Покажи магазин, товари, суму, вільні години, що робити з відсутніми товарами і чого бракує в профілі.\n"
+        "4. confirm_purchase=True передавай лише після мого чіткого «так»."
     )
+
+
+def _version() -> str:
+    try:
+        return version("atb-mcp")
+    except PackageNotFoundError:
+        return "dev"
 
 
 def main() -> None:
@@ -900,7 +1182,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="atb-mcp")
     parser.add_argument("--city-id", type=int, help="Default ATB cityId")
     parser.add_argument("--shop-id", type=int, help="Default ATB shop.id")
+    parser.add_argument("--version", action="version", version=f"atb-mcp {_version()}")
     args, _ = parser.parse_known_args()
+    mcp._mcp_server.version = _version()  # FastMCP reports its own version otherwise
     if args.city_id is not None:
         os.environ["ATB_CITY_ID"] = str(args.city_id)
     if args.shop_id is not None:
