@@ -1,59 +1,136 @@
-# atb-mcp
+<!-- mcp-name: io.github.ArturLys/atb-mcp -->
 
-Unofficial **Model Context Protocol (MCP)** server for **ATB Market** (Ukraine), powered by [`atb-api`](https://github.com/ArturLys/atb-api). Gives Claude and other AI assistants fast search across ATB stores, normalized UAH/kg unit prices, promo campaigns, cart management, pickup slot previews, and order history using pure HTTP (~40 MB RAM).
+# АТБ MCP: ціни, акції та кошик АТБ у Claude
 
-> **Educational & Community Wrapper**
-> Built as an unofficial integration over ATB's mobile APIs (`curl_cffi` TLS impersonation + OIDC PKCE). Upstream API changes or Cloudflare rule updates can break calls at any time; tools surface explicit HTTP/auth errors gracefully. Pickup checkout (`submit_pickup_order`) and cancellation (`cancel_order`) default to staging/preview (`confirm_purchase=False`) and refuse to mutate real orders without explicit confirmation flags.
+[![PyPI](https://img.shields.io/pypi/v/atb-mcp)](https://pypi.org/project/atb-mcp/)
+[![CI](https://github.com/ArturLys/atb-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ArturLys/atb-mcp/actions/workflows/ci.yml)
+[![Glama](https://glama.ai/mcp/servers/ArturLys/atb-mcp/badges/score.svg)](https://glama.ai/mcp/servers/ArturLys/atb-mcp)
 
-## Tools
+[In English](https://github.com/ArturLys/atb-mcp/blob/main/README.en.md)
 
-| Tool | Purpose | Auth Required |
-|---|---|---|
-| `search_products` | Search one shop: the shop's own price, was-price on real discounts, UAH/kg or UAH/L, stock; `promo_only` for items on sale (`md`, `html`, `json`) | No (`shop_id` needed) |
-| `search_multi` | Search up to 20 items concurrently in one call for cross-store price comparison | No (`shop_id` needed) |
-| `browse_categories` | Inspect ATB's category tree or page through a category; `promo_only` for items on sale | No (`shop_id`) |
-| `get_product` | Fetch extended item info (`inStockQuantity`, `cardPrice`, old/new price, unit text) | No |
-| `get_promos` | Active campaigns with their last day and first items, or every item of one campaign | No |
-| `find_shops` | Find shops by city name (typos tolerated) and street, or only pickup shops | No |
-| `set_pickup_shop` | Pin a `shop_id` locally and sync active server self-pickup location | Yes (for server sync) |
-| `manage_cart` | View, add, update (`quantity=0` removes), or clear the live ATB shopping cart | Yes |
-| `preview_checkout_and_slots` | Preview cart checkout metadata (`if_no_product`, `cash` paymethod), profile readiness, and slots | Yes |
-| `get_account_profile` | Read UserInfo readiness (`user_name`/`user_email`), active receiving shop, and status legend | Yes |
-| `submit_pickup_order` | Stage or submit ATB store pickup (`paymethod="cash"` / `Оплата в магазині`) behind `confirm_purchase=True` | Yes |
-| `get_orders_and_receipts` | Read active/completed orders (with Ukrainian status labels + pickup codes) and e-receipts | Yes |
-| `cancel_order` | Inspect ATB cancel reasons or cancel an order behind `confirm_cancel=True` | Yes |
+Цей MCP-сервер дає Claude, Cursor та іншим ШІ-агентам ціни, знижки й точні залишки у твоєму магазині АТБ. Агент збирає список під бюджет, кладе товари в кошик і може замовити самовивіз. Кошик той самий, що в застосунку АТБ на телефоні, тож почати можна в чаті, а закінчити в телефоні.
 
-## Quick Setup
+Це неофіційний проєкт, з компанією АТБ він не пов'язаний.
 
-### 1. Install
+## Як це виглядає
+
+Список на олів'є з лімітом 400 гривень. Ціни справжні, з магазину на Городоцькій, 64 у Львові, 28 грудня 2026:
+
+| Назва | Кількість | Ціна | Сума |
+|---|---:|---:|---:|
+| Картопля | 0.6 кг | 17.89 | 10.73 |
+| Морква | 0.3 кг | 25.89 | 7.77 |
+| Яйце куряче 10 шт Квочка | 1 шт | 61.90 (було 72.70) | 61.90 |
+| Огірки 350г Розумний вибір корнішони солоні | 1 шт | 58.41 (було 81.90) | 58.41 |
+| Горошок зелений 420 г Верес | 1 шт | 51.03 (було 63.90) | 51.03 |
+| Ковбаса Добров Лікарська | 0.4 кг | 455.69 | 182.28 |
+| Майонез 300г Торчин Європейський 72% | 1 шт | 53.82 (було 68.40) | 53.82 |
+| Цибуля ріпчаста | 0.1 кг | 28.80 | 2.88 |
+
+Разом вийшло 428.82 грн, на 28.82 більше за ліміт. Сервер сам знайшов дві заміни: майонез «Розумний вибір» дешевший на 17.10, горошок De Luxe на 15.13. З ними виходить 396.59 грн.
+
+Ще можна попросити таке:
+
+- «Що сьогодні зі знижкою з кави? Порівняй за кілограм.»
+- «Мого корму для кота немає. Чим замінити, щоб теж із рибою?»
+- «Поклади в кошик усе з обраного, крім шоколаду.»
+- «Замов самовивіз на завтра після шостої, заплачу в магазині.»
+
+## Встановлення
+
+### Claude Desktop
+
+Завантаж `atb-mcp.mcpb` з [останнього релізу](https://github.com/ArturLys/atb-mcp/releases/latest), відкрий файл і натисни «Install». Python окремо ставити не треба, Claude сам завантажить усе потрібне під час першого запуску.
+
+### Claude Code
 
 ```bash
-pip install git+https://github.com/ArturLys/atb-mcp.git
+claude mcp add atb -- uvx atb-mcp
 ```
 
-### 2. Configure Claude / MCP Client
+### Cursor, VS Code та інші
+
+Постав [uv](https://docs.astral.sh/uv/getting-started/installation/) і додай у налаштування MCP:
 
 ```json
 {
   "mcpServers": {
-    "atb": {
-      "command": "atb-mcp",
-      "env": {
-        "ATB_CITY_ID": "433",
-        "ATB_SHOP_ID": "1679"
-      }
-    }
+    "atb": { "command": "uvx", "args": ["atb-mcp"] }
   }
 }
 ```
 
-### 3. Optional Login (for live cart, pickup slots, and orders)
+Можна й без uv: `pip install atb-mcp`, тоді команда буде просто `atb-mcp`. Потрібен Python 3.10 або новіший.
 
-Find your store with `atb shops --city ...`, then log in once via SMS OTP:
+### Обери магазин
+
+Ціни й залишки в кожному АТБ свої, тому спершу скажи агенту, де ти купуєш: «Мій АТБ у Стрию на Шевченка». Він знайде магазин і запам'ятає його.
+
+## Вхід в акаунт
+
+Пошук, ціни, акції, магазини й підрахунок списку працюють без входу. Для кошика, обраного, замовлень і чеків скажи «увійди в АТБ». У браузері відкриється сторінка, яка працює на твоєму комп'ютері. Там вводиш номер телефону й код з SMS. У чат вони не потрапляють, і агент їх не бачить.
+
+Дані входу лежать у файлі `~/.config/atb/session.json`. Щоб стерти їх, скажи «вийди з АТБ».
+
+## Інструменти
+
+| Інструмент | Що робить | Вхід |
+|---|---|---|
+| `search_products` | Шукає товар: ціна, стара ціна, ціна за кг, л або шт, залишок | ні |
+| `search_multi` | Шукає до 20 товарів одним викликом | ні |
+| `check_shopping_list` | Рахує список, показує, чого бракує, і вкладає його в бюджет | ні |
+| `find_substitutes` | Підбирає заміну з того самого відділу, лише з того, що є | ні |
+| `get_product` | Картка одного товару | ні |
+| `browse_categories` | Усі відділи й товари в них | ні |
+| `get_promos` | Акції магазину, до якого числа діють і що в них входить | ні |
+| `find_shops` | Магазини за містом і вулицею, розуміє одруківки | ні |
+| `set_pickup_shop` | Запам'ятовує магазин | ні |
+| `account_login` | Вхід, вихід і перевірка входу | |
+| `manage_cart` | Показує і змінює кошик, `max_total` не дає вийти за суму | так |
+| `manage_favorites` | «Обране» з застосунку АТБ | так |
+| `preview_checkout_and_slots` | Вільні години самовивозу | так |
+| `submit_pickup_order` | Замовляє самовивіз з оплатою в магазині | так |
+| `cancel_order` | Скасовує замовлення | так |
+| `get_orders_and_receipts` | Замовлення, код для отримання, чеки | так |
+| `get_account_profile` | Чи заповнені ім'я та пошта для замовлення | так |
+
+## Що варто знати
+
+Замовлення створюється у два кроки. Спершу агент показує магазин, товари, суму й годину, і тільки після твоєї згоди надсилає його. Оплатити онлайн або замовити доставку додому через сервер не можна.
+
+Якщо АТБ відмовляється взяти якийсь товар, решта списку все одно потрапляє в кошик, а агент каже, що не пройшло і чому.
+
+Автоматична заміна мусить бути тим самим видом товару, приблизно тієї ж жирності й розміру. Безлактозне молоко сервер на звичайне не поміняє.
+
+Алкоголь і тютюн АТБ показує з ціною й залишком лише повнолітнім. Якщо тобі є 18, увімкни це в налаштуваннях розширення або постав `ATB_OVER_18=true`.
+
+## Налаштування
+
+Усе необов'язкове, задається змінними середовища.
+
+| Змінна | Для чого |
+|---|---|
+| `ATB_SHOP_ID` | Магазин за замовчуванням, номер дає `find_shops` |
+| `ATB_OVER_18` | `true`, щоб бачити товари 18+ |
+| `ATB_USER_NAME`, `ATB_USER_EMAIL` | Ім'я та пошта для замовлення, якщо в профілі АТБ їх немає |
+| `ATB_SESSION_FILE` | Інше місце для файлу сесії |
+
+## Як це працює
+
+Сервер ходить туди ж, куди й мобільний застосунок АТБ, звичайними HTTP-запитами. Браузер у фоні не запускається. На моєму ноутбуці список із 12 товарів шукається менш ніж за секунду. Ці адреси ніде офіційно не описані, тож після оновлення застосунку щось може зламатися. Якщо так сталося, [напиши в Issues](https://github.com/ArturLys/atb-mcp/issues).
+
+Запити до АТБ живуть в окремій бібліотеці [atb-api](https://github.com/ArturLys/atb-api), її можна взяти для власного бота чи скрипта. Що вдалося дізнатися про сам API, записано в [API.md](https://github.com/ArturLys/atb-mcp/blob/main/API.md).
+
+Подивитися на інструменти без встановлення можна [на Glama](https://glama.ai/mcp/servers/ArturLys/atb-mcp).
+
+## Розробка
 
 ```bash
-atb set-shop --city-id <CITY_ID> --shop-id <SHOP_ID>
-atb login --phone +380XXXXXXXXX
+git clone https://github.com/ArturLys/atb-mcp
+cd atb-mcp
+pip install -e ".[dev]"
+pytest -m "not live"   # без мережі
+pytest                 # разом із запитами до справжнього АТБ, кошика вони не чіпають
 ```
 
-Tokens stay locally in `~/.config/atb/session.json`.
+Ліцензія [MIT](https://github.com/ArturLys/atb-mcp/blob/main/LICENSE).

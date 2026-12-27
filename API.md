@@ -25,7 +25,10 @@ Each shop object has three numbers:
 - `GET /catalog/{id}` returns the whole category in one response and ignores `page`, `sort` and filters (the app filters and sorts on the phone); paging is local.
 - `api.multisearch.io` ignores `page`/`limit`/`offset`; `categories=N` caps hits per category group (default about 10 in total). Its prices lag the shop's own by about 2%, its `label` ("Хіт") is a badge, not a discount, and the pre-discount price is `oldprice`. Each hit's group `category.id` is a `/catalog/{id}`, which is where the real price and stock come from.
 - `GET /promo/actions` lists campaigns with 5 sample products; `GET /promo/actions/{id}?limit=N` adds `endDate` (midnight after the last day), `description` and up to N products.
-- `GET /cart` carries totals as top-level keys (`totalSum`, `dicsountSimple`, `minSumOrder`, ...), and line quantity as `inCartQuantity`.
+- `GET /catalog/list` nests children under `subcategories` (lowercase c). Alcohol and tobacco sections appear only with `isOver18=true`, and their products are missing from `/catalog/{id}` without it, while the search index still returns them.
+- `POST /cart` answers 422 for a sold-out product or a quantity above the stock, 404 for an unknown code. The rest of the cart is not affected.
+- `GET /product/{productCode}/extended` has the aisle in `categoryId` and the brand in `attibutes` (their spelling, `label_slug: torgova-marka`).
+- `GET /cart` carries totals as top-level keys (`totalSum`, `dicsountSimple`, `minSumOrder`, and `totalAtbCard`, the total with the ATB card), and line quantity as `inCartQuantity`.
 
 ## 5-Step OIDC PKCE Login Flow
 1. `POST /register/login` (`Authorization: Basic cmVnX3VzZXI6YmFzaWMqODhwYXNzd29yZCFwcm9kOTk=`, `{"phoneNumber": "+380..."}`) -> `{token}` (`smsToken`)
@@ -36,5 +39,6 @@ Each shop object has three numbers:
 
 ## Endpoints Covered
 - Discovery: `GET /shopsaddresses`, `POST /receiving/get-pickup-shops`, `GET /catalog/list`, `GET /catalog/{id}`, `GET /promo/actions`, `GET /promo/actions/{id}`, `GET /product/{productCode}/extended`
+- Favourites ("Обране"): `GET /wishlist/list`, `POST /wishlist/add` and `POST /wishlist/remove` with `{"productCode": ...}`
 - Cart & Checkout: `GET /cart`, `POST /cart`, `GET /cart/clear`, `POST /receiving/set-self-pickup`, `GET /receiving/user-receiving-method`, `GET /checkout/data`, `GET /checkout/time-slots?checkData=<ts>&deliveryService=1`, `POST /checkout`
 - Profile, Orders & Receipts: `GET https://clientstorage.atbmarket.com/UserInfo`, `GET /orders/statuses`, `GET /orders/active`, `GET /orders/active/{id}`, `GET /orders/completed`, `GET /cabinet/get-cancel-payd-reasons`, `POST /cabinet/cancel-order`, `POST {CHECKS}/getReceipts`

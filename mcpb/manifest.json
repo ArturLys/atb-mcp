@@ -1,0 +1,143 @@
+{
+  "manifest_version": "0.4",
+  "name": "atb-mcp",
+  "display_name": "АТБ: ціни та кошик",
+  "version": "0.2.0",
+  "description": "Ціни, акції й залишки у твоєму магазині АТБ, список під бюджет, кошик і самовивіз. Неофіційне.",
+  "long_description": "Claude бачить ціни, знижки й точні залишки в магазині АТБ, який ти обереш. Він порахує список, підбере дешевші заміни під бюджет, покладе товари в кошик і може замовити самовивіз з оплатою в магазині. Кошик той самий, що в застосунку АТБ на телефоні.\n\nПошук, ціни й акції працюють без входу. Для кошика скажи «увійди в АТБ»: номер і код з SMS вводиш на сторінці у своєму браузері, у чат вони не потрапляють.\n\nПроєкт неофіційний, з компанією АТБ не пов'язаний.",
+  "author": {
+    "name": "Artur Lys",
+    "url": "https://github.com/ArturLys"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ArturLys/atb-mcp"
+  },
+  "homepage": "https://github.com/ArturLys/atb-mcp",
+  "support": "https://github.com/ArturLys/atb-mcp/issues",
+  "license": "MIT",
+  "keywords": [
+    "атб",
+    "ціни",
+    "акції",
+    "кошик",
+    "продукти",
+    "atb",
+    "atbmarket",
+    "grocery",
+    "ukraine"
+  ],
+  "server": {
+    "type": "uv",
+    "entry_point": "server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "server.py"
+      ],
+      "env": {
+        "ATB_SHOP_ID": "${user_config.shop_id}",
+        "ATB_OVER_18": "${user_config.over_18}"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "search_products",
+      "description": "Знайти товар: ціна, знижка, ціна за кг, залишок"
+    },
+    {
+      "name": "search_multi",
+      "description": "Знайти до 20 товарів одразу"
+    },
+    {
+      "name": "browse_categories",
+      "description": "Відділи й товари в них"
+    },
+    {
+      "name": "get_product",
+      "description": "Картка одного товару"
+    },
+    {
+      "name": "get_promos",
+      "description": "Акції магазину"
+    },
+    {
+      "name": "find_shops",
+      "description": "Магазини за містом і вулицею"
+    },
+    {
+      "name": "set_pickup_shop",
+      "description": "Запам'ятати магазин"
+    },
+    {
+      "name": "find_substitutes",
+      "description": "Чим замінити товар"
+    },
+    {
+      "name": "check_shopping_list",
+      "description": "Порахувати список і вкласти його в бюджет"
+    },
+    {
+      "name": "manage_favorites",
+      "description": "Обране з застосунку АТБ"
+    },
+    {
+      "name": "account_login",
+      "description": "Вхід в акаунт через сторінку в браузері"
+    },
+    {
+      "name": "manage_cart",
+      "description": "Показати або змінити кошик"
+    },
+    {
+      "name": "preview_checkout_and_slots",
+      "description": "Вільні години самовивозу"
+    },
+    {
+      "name": "submit_pickup_order",
+      "description": "Замовити самовивіз, лише після твоєї згоди"
+    },
+    {
+      "name": "get_orders_and_receipts",
+      "description": "Замовлення й чеки"
+    },
+    {
+      "name": "get_account_profile",
+      "description": "Чи готовий профіль до замовлення"
+    },
+    {
+      "name": "cancel_order",
+      "description": "Скасувати замовлення"
+    }
+  ],
+  "user_config": {
+    "shop_id": {
+      "type": "string",
+      "title": "Номер магазину",
+      "description": "Можна лишити порожнім і просто сказати Claude, де твій АТБ. Він знайде магазин і запам'ятає.",
+      "required": false,
+      "default": ""
+    },
+    "over_18": {
+      "type": "boolean",
+      "title": "Мені є 18",
+      "description": "Показувати ціни й залишки алкоголю та тютюну.",
+      "required": false,
+      "default": false
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "win32",
+      "darwin",
+      "linux"
+    ],
+    "runtimes": {
+      "python": ">=3.10"
+    }
+  }
+}

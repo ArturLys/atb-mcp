@@ -4,29 +4,38 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atb-mcp"
-version = "0.1.0"
-description = "Unofficial lightweight MCP server for ATB Market search, store pickup, promos, cart management, and receipts"
+version = "0.2.0"
+description = "АТБ у Claude: ціни, акції, залишки, список під бюджет, кошик, самовивіз. MCP server for ATB Market, Ukraine: live prices, stock, promos, cart, pickup."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Artur Lys" }]
-keywords = ["mcp", "mcp-server", "atb", "atbmarket", "grocery", "ukraine", "shopping", "claude"]
+keywords = ["mcp", "mcp-server", "model-context-protocol", "atb", "atbmarket", "атб", "ціни", "акції", "grocery", "shopping-list", "price-comparison", "supermarket", "ukraine", "claude"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Natural Language :: Ukrainian",
     "Operating System :: OS Independent",
 ]
 dependencies = [
     "mcp>=1.2,<2",
-    "atb-api @ git+https://github.com/ArturLys/atb-api.git",
+    "atb-market-api>=0.2,<0.3",
 ]
 
 [project.urls]
 Homepage = "https://github.com/ArturLys/atb-mcp"
 Repository = "https://github.com/ArturLys/atb-mcp"
+Issues = "https://github.com/ArturLys/atb-mcp/issues"
 
 [project.scripts]
 atb-mcp = "atb_mcp:main"
 
 [tool.setuptools]
 py-modules = ["atb_mcp"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: talks to ATB's real servers (read-only)"]

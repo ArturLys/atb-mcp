@@ -1,38 +1,38 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.ArturLys/atb-mcp",
-  "description": "Unofficial lightweight MCP server for ATB Market (Ukraine) grocery search, store pickup, promos, cart, slots, confirmed cash-on-pickup orders, and receipts",
+  "description": "ATB Market (АТБ), Ukraine: live prices, stock, promos, budgeted lists, cart and pickup",
   "repository": {
     "url": "https://github.com/ArturLys/atb-mcp",
     "source": "github"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "atb-mcp",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "ATB_CITY_ID",
-          "description": "Default ATB cityId for catalog, search, and store pickup",
+          "name": "ATB_SHOP_ID",
+          "description": "Default shop_id from find_shops; can also be set in chat with set_pickup_shop",
           "isRequired": false,
           "isSecret": false,
           "format": "string"
         },
         {
-          "name": "ATB_SHOP_ID",
-          "description": "Default ATB shop.id for store pricing, availability, and search location",
+          "name": "ATB_OVER_18",
+          "description": "Set to true to see price and stock of alcohol and tobacco",
           "isRequired": false,
           "isSecret": false,
-          "format": "string"
+          "format": "boolean"
         },
         {
           "name": "ATB_TOKEN",
-          "description": "Optional ATB OAuth Bearer token (or authenticate locally via atb login)",
+          "description": "Ready ATB token instead of signing in with account_login",
           "isRequired": false,
           "isSecret": true,
           "format": "string"
@@ -53,5 +53,6 @@
         }
       ]
     }
-  ]
+  ],
+  "title": "АТБ (ATB Market)"
 }
