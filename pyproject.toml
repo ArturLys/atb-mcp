@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atb-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "АТБ у Claude: ціни, акції, залишки, список під бюджет, кошик, самовивіз. MCP server for ATB Market, Ukraine: live prices, stock, promos, cart, pickup."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,7 +18,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "mcp>=1.2,<2",
+    "mcp>=1.26,<2",
     "atb-market-api>=0.2,<0.3",
 ]
 
@@ -31,7 +31,7 @@ Issues = "https://github.com/ArturLys/atb-mcp/issues"
 atb-mcp = "atb_mcp:main"
 
 [tool.setuptools]
-py-modules = ["atb_mcp"]
+py-modules = ["atb_mcp", "atb_card"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

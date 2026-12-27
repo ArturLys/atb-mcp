@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import warnings
 from contextlib import asynccontextmanager
@@ -26,6 +27,7 @@ from atb_api import (  # noqa: E402
     AuthRequiredError,
     ListLine,
     ShopRequiredError,
+    Swap,
     cheaper_swaps,
     list_total,
 )
@@ -45,6 +47,7 @@ from atb_api.render import (  # noqa: E402
     shops_to_html,
     shops_to_markdown,
 )
+from atb_card import CARD_HTML, CARD_META, CARD_MIME, CARD_URI  # noqa: E402
 
 
 def extract_unit_price(p: AtbProduct) -> str | None:
@@ -547,7 +550,51 @@ def _list_row(line: ListLine) -> str:
     return f"| {title} | {line.quantity:g} {_unit(p)} | {price} | {line.total:.2f} | {state} | `{line.code}` |"
 
 
-@mcp.tool(title="Порахувати список", annotations=_READ)
+def _card_product(p: AtbProduct) -> dict[str, Any]:
+    pictures = (p.model_extra or {}).get("imageUrls") or [None]
+    return {
+        "code": p.resolved_code,
+        "title": p.title.strip(),
+        "price": p.current_price,
+        "was_price": p.was_price,
+        "unit": _unit(p),
+        "step": float(p.step or 1),
+        "stock": float(p.inStockQuantity or 0),
+        "image": p.imageUrl or pictures[0],
+    }
+
+
+def _list_json(shop: str, budget: float | None, lines: list[ListLine], swaps: list[Swap]) -> str:
+    """The list as data: what the card draws, and what a script can read."""
+    cheaper = {s.line.code: _card_product(s.product) for s in swaps}
+    return json.dumps(
+        {
+            "shop": shop,
+            "budget": budget,
+            "total": list_total(lines),
+            "lines": [
+                {
+                    "code": x.code,
+                    "quantity": x.quantity,
+                    "total": x.total,
+                    "error": x.error,
+                    "product": _card_product(x.product) if x.product else None,
+                    "cheaper": cheaper.get(x.code),
+                    "substitutes": [_card_product(p) for p in x.substitutes],
+                }
+                for x in lines
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+@mcp.resource(CARD_URI, name="shopping_list_card", title="Картка списку АТБ", description="Interactive shopping list drawn by check_shopping_list.", mime_type=CARD_MIME, meta=CARD_META)
+def shopping_list_card() -> str:
+    return CARD_HTML
+
+
+@mcp.tool(title="Порахувати список", annotations=_READ, meta={"ui": {"resourceUri": CARD_URI}, "ui/resourceUri": CARD_URI})
 async def check_shopping_list(
     items: Annotated[
         list[CartLine],
@@ -555,12 +602,14 @@ async def check_shopping_list(
     ],
     budget: Annotated[float | None, Field(gt=0, description="Spending limit in UAH. When the list costs more, cheaper swaps of the same kind are proposed.")] = None,
     shop_id: ShopId = None,
+    format: Annotated[Literal["md", "json"], Field(description="'md' for a readable list, 'json' for raw lines with stand-ins and a cheaper product per line.")] = "md",
 ) -> str:
     """Price a whole shopping list at one shop before touching the cart: line totals, exact stock, grand total.
 
     Sold-out and short lines come with stand-ins from the same aisle. With budget, says whether the list fits and,
     if not, the fewest swaps to a cheaper product of the same kind, fat percentage and pack size. Sold-out lines are
     not in the total, and this ignores what is already in the cart. Read-only, no login. Next step: manage_cart.
+    Some apps also draw the list as a card where the user edits it and fills the cart themselves.
     """
     try:
         client = _get_client()
@@ -569,6 +618,16 @@ async def check_shopping_list(
         missing = [x for x in lines if x.product is not None and (not x.available or x.short)]
         total = list_total(lines)
         over = round(total - budget, 2) if budget else 0.0
+        stand_ins = await asyncio.gather(
+            *(client.get_substitutes(x.product, shop_id=sid, limit=3) for x in missing), return_exceptions=True
+        )
+        for line, subs in zip(missing, stand_ins):
+            line.substitutes = subs if isinstance(subs, list) else []
+        if format == "json":
+            # Every possible swap: the user can still raise quantities and go over the budget.
+            swaps = cheaper_swaps(lines, await _aisles(client, lines, sid), math.inf) if budget else []
+            shop = await client.resolve_shop(sid)
+            return _list_json(f"{shop.city_name}, {shop.street}" if shop else f"shop_id {sid}", budget, lines, swaps)
         out = [
             f"## Список АТБ (shop_id {sid})",
             "| Назва | Кількість | Ціна | Сума | Наявність | Код |",
@@ -585,14 +644,10 @@ async def check_shopping_list(
             out.append("Де на полиці менше, ніж треба, сума все одно за всю кількість. Кошик стільки не прийме.")
         if missing:
             out.append("\n### Чим замінити")
-            stand_ins = await asyncio.gather(
-                *(client.get_substitutes(x.product, shop_id=sid, limit=3) for x in missing), return_exceptions=True
-            )
-            for line, subs in zip(missing, stand_ins):
+            for line in missing:
                 out.append(f"{line.product.title.strip()}:")
-                found = subs if isinstance(subs, list) else []
-                out.extend("  " + product_line(p) for p in found)
-                if not found:
+                out.extend("  " + product_line(p) for p in line.substitutes)
+                if not line.substitutes:
                     out.append("  _схожого в наявності немає_")
         if budget and over <= 0:
             out.append(f"\nУ бюджет {budget:g} грн вкладається, лишається {budget - total:.2f} грн.")

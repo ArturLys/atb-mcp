@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
@@ -77,6 +82,11 @@ def test_keyless_stdio_boot_and_list_tools(tmp_path: Path) -> None:
                     assert t.annotations is not None and t.annotations.readOnlyHint is not None, t.name
                     for pname, prop in t.inputSchema.get("properties", {}).items():
                         assert prop.get("description"), f"{t.name}.{pname} has no description"
+
+                # The list card: the tool names a page the server really has, as an MCP Apps page.
+                card = next(t for t in tools_resp.tools if t.name == "check_shopping_list").meta["ui"]["resourceUri"]
+                page = (await session.read_resource(card)).contents[0]
+                assert page.mimeType == "text/html;profile=mcp-app" and page.meta["ui"]["csp"]["resourceDomains"]
 
                 prompts_resp = await session.list_prompts()
                 assert {"shop_atb_list", "prepare_atb_pickup"}.issubset({p.name for p in prompts_resp.prompts})
@@ -236,6 +246,9 @@ class FakeShop:
 
         return find_similar(product, list(self.goods.values()), limit=limit)
 
+    async def resolve_shop(self, _):  # type: ignore[no-untyped-def]
+        return None
+
     async def modify_cart(self, code, quantity, **_):  # type: ignore[no-untyped-def]
         if not self.signed_in:
             raise ApiResponseError(401, "Unauthorized")
@@ -308,6 +321,33 @@ def test_shopping_list_total_substitutes_and_budget(shop: FakeShop) -> None:
     assert "Понад бюджет 100 грн на 20.00" in swap and "дешевше на 30.00 грн" in swap and "вийде 90.00 грн" in swap
     stuck = asyncio.run(atb_mcp.check_shopping_list([_line("4")], budget=10))
     assert "бракує 20.00 грн" in stuck
+
+
+def _tap(items: list[dict[str, object]], budget: float | None, *taps: str) -> dict[str, Any]:
+    """Open the card on this list, press buttons by the start of their label ('GO' is the cart button)."""
+    listed = json.loads(asyncio.run(atb_mcp.check_shopping_list(items, budget=budget, format="json")))
+    job = json.dumps({"html": atb_mcp.CARD_HTML, "list": listed, "taps": taps})
+    run = subprocess.run(["node", str(Path(__file__).with_name("tap_card.mjs"))], input=job, capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert run.returncode == 0, run.stderr
+    return json.loads(run.stdout)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs Node")
+def test_card_counts_swaps_and_fills_the_cart(shop: FakeShop) -> None:
+    out = _tap([_line("1", 2), _line("4")], 130, "Молоко 0,9 кг Своя Лінія", "Більше: Хліб", "GO")
+    assert out["totals"] == ["150,00 грн", "120,00 грн", "150,00 грн", "150,00 грн"]
+    assert out["cart"][0]["items"] == [{"productCode": "2", "quantity": 2}, {"productCode": "4", "quantity": 2}]
+    assert "код 2, 2 шт" in out["told"] and "поклав" in out["told"]
+
+    # A stand-in that is already on the list adds up; undoing it after the cart was filled takes it back out.
+    out = _tap([_line("2"), _line("3")], None, "Взяти Молоко 0,9 кг Своя Лінія", "GO", "Повернути", "Менше: Молоко", "GO")
+    assert out["totals"] == ["45,00 грн", "90,00 грн", "90,00 грн", "45,00 грн", "0,00 грн", "0,00 грн"]
+    assert [c["items"] for c in out["cart"]] == [[{"productCode": "2", "quantity": 2}], [{"productCode": "2", "quantity": 0}]]
+
+
+def test_card_is_self_contained() -> None:
+    assert not re.findall(r"""(?:src|href)=["']|@import|url\(""", atb_mcp.CARD_HTML)
+    assert "innerHTML" not in atb_mcp.CARD_HTML  # titles come from ATB's catalogue, so they are only ever text
 
 
 def test_favorites_and_missing_codes(shop: FakeShop) -> None:

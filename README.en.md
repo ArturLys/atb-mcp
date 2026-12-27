@@ -6,6 +6,16 @@ An MCP server for ATB Market (АТБ), the Ukrainian grocery chain. It gives Cla
 
 This is an unofficial project with no connection to ATB.
 
+## What it looks like
+
+Ask Claude for a shopping list and it draws it as a card in the chat. You change amounts with the buttons, take a cheaper swap with one tap, and "У кошик" puts everything in your ATB cart.
+
+![An ATB shopping list card in a Claude chat: prices, discounts, quantity buttons and cheaper swaps](https://raw.githubusercontent.com/ArturLys/atb-mcp/main/docs/card.png)
+
+These are groceries for an Olivier salad with a 420 UAH limit, at real prices from a shop in Lviv on 28 December 2026. The list came out 26.96 over, so the server found cheaper peas and mayonnaise, which bring it down to 407.16.
+
+Claude Desktop draws the card, and so do [other apps that support MCP Apps](https://modelcontextprotocol.io/extensions/client-matrix). In a terminal the same list comes as a table.
+
 ## Install
 
 **Claude Desktop:** download `atb-mcp.mcpb` from the [latest release](https://github.com/ArturLys/atb-mcp/releases/latest), open it and press Install. You don't need Python; Claude downloads what it needs on first start.
@@ -36,7 +46,7 @@ Search, prices, promos, shops and list pricing need no account. For the cart, fa
 |---|---|---|
 | `search_products` | Find a product: price, old price, price per kg, litre or piece, stock | no |
 | `search_multi` | Up to 20 searches in one call | no |
-| `check_shopping_list` | Price a list, flag what is missing, fit it into a budget | no |
+| `check_shopping_list` | Price a list, flag what is missing, fit it into a budget. Draws the card | no |
 | `find_substitutes` | In-stock stand-ins from the same aisle | no |
 | `get_product` | One product's card | no |
 | `browse_categories` | Every aisle and what is in it | no |
@@ -54,7 +64,7 @@ Search, prices, promos, shops and list pricing need no account. For the cart, fa
 
 ## Good to know
 
-Orders take two steps. The agent shows the shop, items, total and hour first and sends the order only after you agree. Online payment and home delivery are not supported.
+The card's cart button changes your real cart but orders nothing. Orders take two steps. The agent shows the shop, items, total and hour first and sends the order only after you agree. Online payment and home delivery are not supported.
 
 When ATB refuses an item, the rest of the list still goes into the cart and the agent tells you what was refused and why.
 
